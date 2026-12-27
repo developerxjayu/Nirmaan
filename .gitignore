@@ -1,0 +1,7 @@
+/target
+.nirmaan/
+.env
+.env.*
+!.env.example
+*.db
+*.db-*

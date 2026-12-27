@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+repository = "https://github.com/developerxjayu/Nirmaan"
+
+[workspace.dependencies]
+nirmaan-core = { path = "crates/nirmaan-core" }
+nirmaan-permissions = { path = "crates/nirmaan-permissions" }
+nirmaan-tools = { path = "crates/nirmaan-tools" }
+
+anyhow = "1"
+async-trait = "0.1"
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+futures-util = "0.3"
+ignore = "0.4"
+libc = "0.2"
+ratatui = "0.30"
+regex = "1"
+# 0.12 + ring keeps the TLS build simple on Termux and ARM.
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+similar = "2"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "net", "signal"] }
+tokio-util = "0.7"
+toml = "0.8"
+unicode-width = "0.2"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1

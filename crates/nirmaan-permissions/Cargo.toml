@@ -1,0 +1,10 @@
+[package]
+name = "nirmaan-permissions"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nirmaan-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
