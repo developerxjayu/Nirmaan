@@ -1,0 +1,15 @@
+[package]
+name = "nirmaan-providers"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nirmaan-core.workspace = true
+async-trait.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

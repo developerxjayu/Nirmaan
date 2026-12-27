@@ -1,0 +1,17 @@
+[package]
+name = "nirmaan-agent"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nirmaan-core.workspace = true
+nirmaan-permissions.workspace = true
+nirmaan-providers.workspace = true
+nirmaan-store.workspace = true
+nirmaan-tools.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

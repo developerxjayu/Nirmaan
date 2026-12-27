@@ -11,6 +11,9 @@ repository = "https://github.com/developerxjayu/Nirmaan"
 nirmaan-core = { path = "crates/nirmaan-core" }
 nirmaan-permissions = { path = "crates/nirmaan-permissions" }
 nirmaan-tools = { path = "crates/nirmaan-tools" }
+nirmaan-providers = { path = "crates/nirmaan-providers" }
+nirmaan-store = { path = "crates/nirmaan-store" }
+nirmaan-agent = { path = "crates/nirmaan-agent" }
 
 anyhow = "1"
 async-trait = "0.1"

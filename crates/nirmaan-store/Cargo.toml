@@ -1,0 +1,15 @@
+[package]
+name = "nirmaan-store"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nirmaan-core.workspace = true
+anyhow.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
