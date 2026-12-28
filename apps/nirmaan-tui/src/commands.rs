@@ -186,7 +186,8 @@ fn limit(app: &mut App, index: usize, set: Option<u64>) -> u64 {
     macro_rules! field {
         ($f:expr) => {{
             if let Some(v) = set {
-                $f = v.try_into().unwrap_or_default();
+                // Too large means as large as possible, never 0 (unlimited).
+                $f = v.try_into().unwrap_or(!0);
             }
             $f as u64
         }};
@@ -220,6 +221,16 @@ fn config_menu(app: &mut App) -> Menu {
     };
     items.push(("Reduced motion".into(), motion.into(), Act::Motion));
     Menu::new("Agent configuration", items)
+}
+
+/// Menus show values, so build this one afresh after a change.
+fn show_config(app: &mut App, selected: usize) {
+    if matches!(app.overlays.last(), Some(Overlay::Menu(_))) {
+        app.overlays.pop();
+    }
+    let mut menu = config_menu(app);
+    menu.selected = selected;
+    app.overlays.push(Overlay::Menu(menu));
 }
 
 fn model_menu(app: &App) -> Menu {
@@ -630,6 +641,7 @@ fn choose(app: &mut App, act: Act) {
         Act::Motion => {
             app.config.reduced_motion = !app.config.reduced_motion;
             app.save_config();
+            show_config(app, LIMITS.len());
         }
     }
 }
@@ -654,6 +666,7 @@ fn submit_prompt(app: &mut App, field: Field, value: String) {
             Ok(n) => {
                 limit(app, index, Some(n));
                 app.save_config();
+                show_config(app, index);
             }
             Err(_) => app.notice("Enter a whole number."),
         },

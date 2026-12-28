@@ -204,3 +204,23 @@ fn an_interrupted_run_hands_queued_messages_back() {
     assert!(app.follow_ups.lock().unwrap().is_empty());
     assert_eq!(app.input.iter().collect::<String>(), "then deploy");
 }
+
+#[test]
+fn a_changed_limit_shows_in_the_menu_and_is_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    for c in "/agent-config".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Backspace);
+    press(&mut app, KeyCode::Backspace);
+    for c in "99999999999".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Enter);
+    let lines = screen(&mut app, 80, 24);
+    assert!(find(&lines, "Max agent steps (build)").contains("4294967295"));
+    assert_eq!(app.config.limits.max_steps, u32::MAX);
+}
