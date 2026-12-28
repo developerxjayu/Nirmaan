@@ -224,3 +224,36 @@ fn a_changed_limit_shows_in_the_menu_and_is_saved() {
     assert!(find(&lines, "Max agent steps (build)").contains("4294967295"));
     assert_eq!(app.config.limits.max_steps, u32::MAX);
 }
+
+#[test]
+fn unrestricted_needs_a_second_yes_and_motion_can_be_reduced() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    let command = |app: &mut App, text: &str| {
+        for c in text.chars() {
+            press(app, KeyCode::Char(c));
+        }
+        press(app, KeyCode::Enter);
+    };
+    command(&mut app, "/permissions");
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Enter);
+    // Enter alone cancels.
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.config.permissions, nirmaan_core::Profile::Balanced);
+    while !app.overlays.is_empty() {
+        press(&mut app, KeyCode::Esc);
+    }
+    command(&mut app, "/permissions");
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.config.permissions, nirmaan_core::Profile::Unrestricted);
+
+    command(&mut app, "/agent-config");
+    press(&mut app, KeyCode::Char('7'));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.config.reduced_motion);
+    assert!(find(&screen(&mut app, 80, 24), "Reduced motion").contains("on"));
+}
