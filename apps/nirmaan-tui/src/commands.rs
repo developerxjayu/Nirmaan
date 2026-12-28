@@ -1,0 +1,837 @@
+//! Slash commands, menus, prompts and the two dialogs the engine can open.
+
+use nirmaan_core::config::{ModelConfig, ProviderConfig, ProviderKind, ThinkingStyle};
+use nirmaan_core::{Approval, Mode, Profile, Question};
+use nirmaan_permissions::Workspace;
+use nirmaan_providers::connect;
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use tokio::sync::oneshot;
+
+use crate::app::{App, Request};
+
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("/help", "Show commands and keys"),
+    ("/model", "Choose a model, or add models and providers"),
+    ("/mode", "Change how the agent works"),
+    ("/permissions", "Choose what needs your approval"),
+    ("/sessions", "Browse previous sessions"),
+    ("/session", "New, rename, delete, clear or export"),
+    ("/new", "Start a new session"),
+    ("/workspace", "Select the project directory"),
+    ("/memory", "Inspect and delete project notes"),
+    ("/agent-config", "Limits, timeouts and animation"),
+    ("/queue", "Remove queued follow-up messages"),
+    ("/export", "Save this session as Markdown"),
+    ("/clear", "Clear this session's history"),
+    ("/doctor", "Check the setup"),
+    ("/quit", "Leave Nirmaan"),
+    ("/exit", "Leave Nirmaan"),
+];
+
+/// What choosing a menu entry does.
+#[derive(Clone)]
+pub enum Act {
+    Cancel,
+    Mode(Mode),
+    Profile(Profile),
+    ConfirmUnrestricted,
+    Model(String),
+    Level(String, Option<String>),
+    AddModel,
+    ModelSource(String),
+    Discover(String),
+    TypeModel(String),
+    NewModel(String, String),
+    Thinking(String, String, ThinkingStyle),
+    AddProvider,
+    ProviderKind(String, ProviderKind),
+    NewSession,
+    AllSessions,
+    Rename,
+    DeleteCurrent,
+    DeleteSession(String),
+    Clear,
+    ConfirmClear,
+    Export,
+    Note(i64, String),
+    DeleteNote(i64),
+    Unqueue(usize),
+    Limit(usize),
+    Motion,
+}
+
+pub struct Menu {
+    pub title: String,
+    pub items: Vec<(String, String, Act)>,
+    pub selected: usize,
+    pub filter: String,
+}
+
+impl Menu {
+    fn new(title: impl Into<String>, items: Vec<(String, String, Act)>) -> Self {
+        Self {
+            title: title.into(),
+            items,
+            selected: 0,
+            filter: String::new(),
+        }
+    }
+
+    /// "No" comes first, so Enter alone never destroys anything.
+    pub fn confirm(title: String, yes: &str, act: Act) -> Self {
+        Self::new(
+            title,
+            vec![
+                ("Cancel".into(), String::new(), Act::Cancel),
+                (yes.into(), String::new(), act),
+            ],
+        )
+    }
+
+    pub fn visible(&self) -> Vec<&(String, String, Act)> {
+        let needle = self.filter.to_lowercase();
+        self.items
+            .iter()
+            .filter(|(label, help, _)| {
+                label.to_lowercase().contains(&needle) || help.to_lowercase().contains(&needle)
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone)]
+pub enum Field {
+    Rename(String),
+    Workspace,
+    Limit(usize),
+    ModelId(String),
+    ProviderName,
+    ProviderUrl(ProviderConfig),
+    ProviderEnv(ProviderConfig),
+}
+
+pub struct Prompt {
+    pub title: String,
+    pub value: String,
+    field: Field,
+}
+
+pub struct Ask {
+    pub question: Question,
+    pub selected: usize,
+    pub checked: Vec<bool>,
+    pub typed: String,
+    reply: Option<oneshot::Sender<Option<Vec<String>>>>,
+}
+
+impl Ask {
+    pub fn new(question: Question, reply: oneshot::Sender<Option<Vec<String>>>) -> Self {
+        Self {
+            checked: vec![false; question.options.len()],
+            question,
+            selected: 0,
+            typed: String::new(),
+            reply: Some(reply),
+        }
+    }
+}
+
+pub const APPROVALS: [(&str, Approval); 3] = [
+    ("Allow once", Approval::Once),
+    ("Allow for this session", Approval::Session),
+    ("Deny", Approval::Deny),
+];
+
+pub enum Overlay {
+    Menu(Menu),
+    Prompt(Prompt),
+    Approval(String, Option<oneshot::Sender<Approval>>, usize),
+    Question(Ask),
+}
+
+fn prompt(title: impl Into<String>, value: impl Into<String>, field: Field) -> Overlay {
+    Overlay::Prompt(Prompt {
+        title: title.into(),
+        value: value.into(),
+        field,
+    })
+}
+
+pub fn rename_prompt(id: String, title: String) -> Overlay {
+    prompt("Rename session", title, Field::Rename(id))
+}
+
+pub fn discovered(provider: &str, models: Vec<String>) -> Menu {
+    let items = models
+        .into_iter()
+        .map(|id| {
+            let act = Act::NewModel(provider.into(), id.clone());
+            (id, String::new(), act)
+        })
+        .collect();
+    Menu::new(format!("Models from {provider} (type to filter)"), items)
+}
+
+const LIMITS: [&str; 6] = [
+    "Max agent steps (build)",
+    "Max agent steps (goal)",
+    "Max retries",
+    "Max runtime (seconds)",
+    "Command timeout (seconds)",
+    "Context budget (tokens)",
+];
+
+fn limit(app: &mut App, index: usize, set: Option<u64>) -> u64 {
+    let l = &mut app.config.limits;
+    macro_rules! field {
+        ($f:expr) => {{
+            if let Some(v) = set {
+                $f = v.try_into().unwrap_or_default();
+            }
+            $f as u64
+        }};
+    }
+    match index {
+        0 => field!(l.max_steps),
+        1 => field!(l.goal_max_steps),
+        2 => field!(l.max_retries),
+        3 => field!(l.max_runtime_secs),
+        4 => field!(l.command_timeout_secs),
+        _ => field!(l.context_tokens),
+    }
+}
+
+fn config_menu(app: &mut App) -> Menu {
+    let mut items: Vec<_> = LIMITS
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let value = match limit(app, i, None) {
+                0 => "unlimited".into(),
+                n => n.to_string(),
+            };
+            (name.to_string(), value, Act::Limit(i))
+        })
+        .collect();
+    let motion = if app.config.reduced_motion {
+        "on"
+    } else {
+        "off"
+    };
+    items.push(("Reduced motion".into(), motion.into(), Act::Motion));
+    Menu::new("Agent configuration", items)
+}
+
+fn model_menu(app: &App) -> Menu {
+    let mut items: Vec<_> = app
+        .config
+        .models
+        .iter()
+        .map(|m| {
+            let current = if m.key() == app.config.model {
+                " · current"
+            } else {
+                ""
+            };
+            (
+                m.id.clone(),
+                format!("{}{current}", m.provider),
+                Act::Model(m.key()),
+            )
+        })
+        .collect();
+    items.push((
+        "Add a model…".into(),
+        "From a configured provider".into(),
+        Act::AddModel,
+    ));
+    items.push((
+        "Add a provider…".into(),
+        "Any supported or OpenAI-compatible API".into(),
+        Act::AddProvider,
+    ));
+    Menu::new("Select model", items)
+}
+
+fn help(app: &mut App) {
+    let mut text = String::new();
+    for (name, about) in COMMANDS {
+        text.push_str(&format!("{name:<15}{about}\n"));
+    }
+    text.push_str(
+        "\nEnter send · Alt+Enter new line · Esc interrupt\n\
+         Ctrl+O open activity · Tab browse activity\n\
+         Ctrl+B or ← (empty input) sessions\n\
+         Ctrl+X remove last queued message · PgUp/PgDn scroll",
+    );
+    app.notice(text);
+}
+
+/// Run a slash command by name.
+pub fn run(app: &mut App, line: &str) {
+    let name = line.split_whitespace().next().unwrap_or("");
+    let busy = app.running.is_some();
+    if busy && matches!(name, "/new" | "/session" | "/workspace" | "/clear") {
+        app.notice("Interrupt the current task first (Esc).");
+        return;
+    }
+    let menu = match name {
+        "/help" => return help(app),
+        "/quit" | "/exit" => return app.quit = true,
+        "/model" => model_menu(app),
+        "/mode" => Menu::new(
+            "Agent mode",
+            Mode::ALL
+                .iter()
+                .map(|m| (m.label().into(), m.help().into(), Act::Mode(*m)))
+                .collect(),
+        ),
+        "/permissions" => Menu::new(
+            "Update permissions",
+            Profile::ALL
+                .iter()
+                .map(|p| {
+                    let act = match p {
+                        Profile::Unrestricted => Act::ConfirmUnrestricted,
+                        p => Act::Profile(*p),
+                    };
+                    (p.label().into(), p.help().into(), act)
+                })
+                .collect(),
+        ),
+        "/sessions" => return app.open_sidebar(),
+        "/session" => Menu::new(
+            "Session management",
+            [
+                ("New session", Act::NewSession),
+                ("All sessions", Act::AllSessions),
+                ("Rename session", Act::Rename),
+                ("Delete session", Act::DeleteCurrent),
+                ("Clear session", Act::Clear),
+                ("Export session", Act::Export),
+                ("Back", Act::Cancel),
+            ]
+            .into_iter()
+            .map(|(label, act)| (label.to_string(), String::new(), act))
+            .collect(),
+        ),
+        "/new" => return app.new_session(),
+        "/workspace" => {
+            let current = app
+                .workspace
+                .as_ref()
+                .map(|w| w.root().display().to_string())
+                .unwrap_or_default();
+            app.overlays
+                .push(prompt("Workspace directory", current, Field::Workspace));
+            return;
+        }
+        "/memory" => {
+            let Some(workspace) = &app.workspace else {
+                return app.notice("No workspace, so there are no project notes.");
+            };
+            let notes = app.store.notes(workspace.root());
+            let Some(notes) = app.report(notes) else {
+                return;
+            };
+            if notes.is_empty() {
+                return app.notice("No notes saved for this project yet.");
+            }
+            Menu::new(
+                "Project notes (Enter to delete)",
+                notes
+                    .into_iter()
+                    .map(|(id, note)| (note.clone(), String::new(), Act::Note(id, note)))
+                    .collect(),
+            )
+        }
+        "/agent-config" => config_menu(app),
+        "/queue" => {
+            let queued: Vec<String> = app
+                .follow_ups
+                .lock()
+                .expect("queue")
+                .iter()
+                .cloned()
+                .collect();
+            if queued.is_empty() {
+                return app.notice("Nothing is queued.");
+            }
+            Menu::new(
+                "Queued messages (Enter to remove)",
+                queued
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, text)| (text, String::new(), Act::Unqueue(i)))
+                    .collect(),
+            )
+        }
+        "/export" => return export(app),
+        "/clear" => Menu::confirm(
+            "Clear this session's history? Project notes are kept.".into(),
+            "Clear",
+            Act::ConfirmClear,
+        ),
+        "/doctor" => return doctor(app),
+        other => return app.notice(format!("Unknown command {other}. Try /help.")),
+    };
+    app.overlays.push(Overlay::Menu(menu));
+}
+
+fn export(app: &mut App) {
+    let Some(id) = app.current_session().map(String::from) else {
+        return app.notice("There is nothing to export yet.");
+    };
+    let name = format!("nirmaan-session-{}.md", &id[..8.min(id.len())]);
+    let dir = app
+        .workspace
+        .as_ref()
+        .map(|w| w.root().to_path_buf())
+        .unwrap_or_else(|| ".".into());
+    let path = dir.join(name);
+    let result = app.store.export_markdown(&id).and_then(|text| {
+        std::fs::write(&path, text)?;
+        Ok(())
+    });
+    if app.report(result).is_some() {
+        app.notice(format!("Exported to {}", path.display()));
+    }
+}
+
+fn doctor(app: &mut App) {
+    let mut text = format!(
+        "Nirmaan {} on {}/{}\nConfig: {}\nWorkspace: {}\n",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        app.config_path.display(),
+        app.workspace
+            .as_ref()
+            .map_or("none (chat only)".into(), |w| w
+                .root()
+                .display()
+                .to_string()),
+    );
+    for p in &app.config.providers {
+        let key = match &p.api_key_env {
+            Some(env) if std::env::var_os(env).is_some() => format!("{env} is set"),
+            Some(env) => format!("{env} is not set"),
+            None => "no key needed".into(),
+        };
+        text.push_str(&format!("{}: {key}\n", p.name));
+    }
+    app.notice(text);
+}
+
+fn set_model(app: &mut App, key: String) {
+    app.config.model = key;
+    app.save_config();
+}
+
+fn choose(app: &mut App, act: Act) {
+    match act {
+        Act::Cancel => {}
+        Act::Mode(mode) => {
+            app.config.mode = mode;
+            app.save_config();
+        }
+        Act::Profile(profile) => {
+            app.config.permissions = profile;
+            app.reset_grants();
+            app.save_config();
+        }
+        Act::ConfirmUnrestricted => app.overlays.push(Overlay::Menu(Menu::confirm(
+            "Run commands and change files without asking?".into(),
+            "Yes, unrestricted",
+            Act::Profile(Profile::Unrestricted),
+        ))),
+        Act::Model(key) => {
+            let Some(model) = app.config.models.iter().find(|m| m.key() == key) else {
+                return;
+            };
+            let levels = model.thinking.levels();
+            if levels.is_empty() {
+                return set_model(app, key);
+            }
+            let items = levels
+                .iter()
+                .map(|l| {
+                    let act = Act::Level(key.clone(), Some(l.to_string()));
+                    (l.to_string(), String::new(), act)
+                })
+                .collect();
+            app.overlays
+                .push(Overlay::Menu(Menu::new("Thinking level", items)));
+        }
+        Act::Level(key, level) => {
+            if let Some(model) = app.config.models.iter_mut().find(|m| m.key() == key) {
+                model.level = level;
+            }
+            set_model(app, key);
+        }
+        Act::AddModel => {
+            let items = app
+                .config
+                .providers
+                .iter()
+                .map(|p| {
+                    (
+                        p.name.clone(),
+                        p.url().to_string(),
+                        Act::ModelSource(p.name.clone()),
+                    )
+                })
+                .collect();
+            app.overlays
+                .push(Overlay::Menu(Menu::new("Which provider?", items)));
+        }
+        Act::ModelSource(provider) => app.overlays.push(Overlay::Menu(Menu::new(
+            "Add a model",
+            vec![
+                (
+                    "Discover".into(),
+                    "Ask the provider for its models".into(),
+                    Act::Discover(provider.clone()),
+                ),
+                (
+                    "Type an id".into(),
+                    "Enter the model identifier".into(),
+                    Act::TypeModel(provider),
+                ),
+            ],
+        ))),
+        Act::Discover(name) => {
+            let Some(config) = app.config.providers.iter().find(|p| p.name == name) else {
+                return;
+            };
+            let placeholder = ModelConfig {
+                provider: name.clone(),
+                id: String::new(),
+                thinking: ThinkingStyle::None,
+                level: None,
+            };
+            let connected = connect(config, &placeholder);
+            let requests = app.requests.clone();
+            app.notice(format!("Asking {name} for its models…"));
+            tokio::spawn(async move {
+                let result = match connected {
+                    Ok(provider) => provider.list_models().await.map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                let _ = requests.send(Request::Models(name, result));
+            });
+        }
+        Act::TypeModel(provider) => {
+            app.overlays
+                .push(prompt("Model id", "", Field::ModelId(provider)));
+        }
+        Act::NewModel(provider, id) => {
+            let items = [
+                (ThinkingStyle::None, "none", "No reasoning control"),
+                (ThinkingStyle::Effort, "effort", "Named effort levels"),
+                (
+                    ThinkingStyle::Budget,
+                    "budget",
+                    "Token budget (older Claude models)",
+                ),
+            ]
+            .into_iter()
+            .map(|(style, label, about)| {
+                let act = Act::Thinking(provider.clone(), id.clone(), style);
+                (label.to_string(), about.to_string(), act)
+            })
+            .collect();
+            app.overlays.push(Overlay::Menu(Menu::new(
+                "Which reasoning control does this model support?",
+                items,
+            )));
+        }
+        Act::Thinking(provider, id, thinking) => {
+            let model = ModelConfig {
+                provider,
+                id,
+                thinking,
+                level: None,
+            };
+            let key = model.key();
+            app.config.models.retain(|m| m.key() != key);
+            app.config.models.push(model);
+            set_model(app, key);
+        }
+        Act::AddProvider => app.overlays.push(prompt(
+            "Provider name (no spaces or /)",
+            "",
+            Field::ProviderName,
+        )),
+        Act::ProviderKind(name, kind) => {
+            let mut provider = ProviderConfig::preset(kind);
+            provider.name = name;
+            app.overlays.push(prompt(
+                "Base URL",
+                kind.default_base_url(),
+                Field::ProviderUrl(provider),
+            ));
+        }
+        Act::NewSession => app.new_session(),
+        Act::AllSessions => app.open_sidebar(),
+        Act::Rename => match app.current_session().map(String::from) {
+            Some(id) => {
+                let title = app
+                    .store
+                    .session(&id)
+                    .ok()
+                    .flatten()
+                    .map(|s| s.title)
+                    .unwrap_or_default();
+                app.overlays.push(rename_prompt(id, title));
+            }
+            None => app.notice("This session is empty."),
+        },
+        Act::DeleteCurrent => match app.current_session().map(String::from) {
+            Some(id) => app.overlays.push(Overlay::Menu(Menu::confirm(
+                "Delete this session? This cannot be undone.".into(),
+                "Delete",
+                Act::DeleteSession(id),
+            ))),
+            None => app.notice("This session is empty."),
+        },
+        Act::DeleteSession(id) => app.delete_session(&id),
+        Act::Clear => run(app, "/clear"),
+        Act::ConfirmClear => {
+            if let Some(id) = app.current_session().map(String::from) {
+                if app.report(app.store.clear(&id)).is_some() {
+                    app.entries.clear();
+                    app.reset_grants();
+                    app.focus = None;
+                }
+            }
+        }
+        Act::Export => export(app),
+        Act::Note(id, note) => app.overlays.push(Overlay::Menu(Menu::confirm(
+            format!("Delete the note “{note}”?"),
+            "Delete",
+            Act::DeleteNote(id),
+        ))),
+        Act::DeleteNote(id) => {
+            let result = app.store.delete_note(id);
+            app.report(result);
+        }
+        Act::Unqueue(index) => {
+            app.follow_ups.lock().expect("queue").remove(index);
+        }
+        Act::Limit(index) => {
+            let value = limit(app, index, None).to_string();
+            app.overlays.push(prompt(
+                format!("{} (0 = unlimited)", LIMITS[index]),
+                value,
+                Field::Limit(index),
+            ));
+        }
+        Act::Motion => {
+            app.config.reduced_motion = !app.config.reduced_motion;
+            app.save_config();
+        }
+    }
+}
+
+fn submit_prompt(app: &mut App, field: Field, value: String) {
+    let value = value.trim().to_string();
+    match field {
+        Field::Rename(id) if !value.is_empty() => {
+            let result = app.store.rename(&id, &value);
+            app.report(result);
+            app.after_rename();
+        }
+        Field::Workspace => match Workspace::open(value.as_ref()) {
+            Ok(workspace) => {
+                app.new_session();
+                app.notice(format!("Workspace: {}", workspace.root().display()));
+                app.workspace = Some(workspace);
+            }
+            Err(error) => app.notice(error),
+        },
+        Field::Limit(index) => match value.parse() {
+            Ok(n) => {
+                limit(app, index, Some(n));
+                app.save_config();
+            }
+            Err(_) => app.notice("Enter a whole number."),
+        },
+        Field::ModelId(provider) if !value.is_empty() => {
+            choose(app, Act::NewModel(provider, value))
+        }
+        Field::ProviderName => {
+            if value.is_empty() || value.contains(['/', ' ']) {
+                return app.notice("The name cannot be empty or contain spaces or /.");
+            }
+            let items = ProviderKind::ALL
+                .iter()
+                .map(|k| {
+                    let act = Act::ProviderKind(value.clone(), *k);
+                    (k.label().into(), k.default_base_url().into(), act)
+                })
+                .collect();
+            app.overlays
+                .push(Overlay::Menu(Menu::new("Provider type", items)));
+        }
+        Field::ProviderUrl(mut provider) => {
+            provider.base_url =
+                (!value.is_empty() && value != provider.kind.default_base_url()).then_some(value);
+            let env = provider.api_key_env.clone().unwrap_or_default();
+            app.overlays.push(prompt(
+                "Environment variable holding the API key (empty for none)",
+                env,
+                Field::ProviderEnv(provider),
+            ));
+        }
+        Field::ProviderEnv(mut provider) => {
+            provider.api_key_env = (!value.is_empty()).then_some(value);
+            let name = provider.name.clone();
+            app.config.providers.retain(|p| p.name != name);
+            app.config.providers.push(provider);
+            app.save_config();
+            choose(app, Act::ModelSource(name));
+        }
+        _ => {}
+    }
+}
+
+/// Keys while a menu, prompt or dialog is open.
+pub fn overlay_key(app: &mut App, key: KeyEvent) {
+    let dialog = matches!(
+        app.overlays.last(),
+        Some(Overlay::Approval(..) | Overlay::Question(..))
+    );
+    if dialog && app.guarded(key.code) {
+        return;
+    }
+    let Some(mut overlay) = app.overlays.pop() else {
+        return;
+    };
+    // Each arm either returns (closing the overlay) or falls through to keep it.
+    match &mut overlay {
+        Overlay::Menu(menu) => {
+            let count = menu.visible().len();
+            match key.code {
+                KeyCode::Esc => return,
+                KeyCode::Up if count > 0 => {
+                    menu.selected = menu.selected.checked_sub(1).unwrap_or(count - 1)
+                }
+                KeyCode::Down if count > 0 => menu.selected = (menu.selected + 1) % count,
+                KeyCode::Enter => {
+                    if let Some((_, _, act)) = menu.visible().get(menu.selected) {
+                        let act = act.clone();
+                        // Submenus keep their parent so Esc goes back.
+                        let parent = matches!(
+                            act,
+                            Act::AddModel
+                                | Act::ModelSource(_)
+                                | Act::Limit(_)
+                                | Act::ConfirmUnrestricted
+                        );
+                        if parent {
+                            app.overlays.push(overlay);
+                            return choose(app, act);
+                        }
+                        // A waiting dialog is not part of this menu.
+                        app.overlays
+                            .retain(|o| matches!(o, Overlay::Approval(..) | Overlay::Question(..)));
+                        return choose(app, act);
+                    }
+                }
+                KeyCode::Backspace => {
+                    menu.filter.pop();
+                    menu.selected = 0;
+                }
+                KeyCode::Char(c) => {
+                    // Digits pick an entry directly.
+                    match c.to_digit(10) {
+                        Some(n) if menu.filter.is_empty() && n >= 1 && n as usize <= count => {
+                            menu.selected = n as usize - 1
+                        }
+                        _ => {
+                            menu.filter.push(c);
+                            menu.selected = 0;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Overlay::Prompt(p) => match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => return submit_prompt(app, p.field.clone(), p.value.clone()),
+            KeyCode::Backspace => {
+                p.value.pop();
+            }
+            KeyCode::Char(c) => p.value.push(c),
+            _ => {}
+        },
+        Overlay::Approval(_, reply, selected) => {
+            let decided = match key.code {
+                KeyCode::Up => {
+                    *selected = selected.saturating_sub(1);
+                    None
+                }
+                KeyCode::Down => {
+                    *selected = (*selected + 1).min(2);
+                    None
+                }
+                KeyCode::Enter => Some(APPROVALS[*selected].1),
+                KeyCode::Char('1' | 'y') => Some(Approval::Once),
+                KeyCode::Char('2' | 'a') => Some(Approval::Session),
+                KeyCode::Char('3' | 'n') | KeyCode::Esc => Some(Approval::Deny),
+                _ => None,
+            };
+            if let Some(answer) = decided {
+                if let Some(reply) = reply.take() {
+                    let _ = reply.send(answer);
+                }
+                return;
+            }
+        }
+        Overlay::Question(ask) => {
+            let options = ask.question.options.len();
+            match key.code {
+                KeyCode::Esc => return,
+                KeyCode::Up => ask.selected = ask.selected.saturating_sub(1),
+                KeyCode::Down => ask.selected = (ask.selected + 1).min(options.saturating_sub(1)),
+                KeyCode::Char(' ') if ask.question.multiple && ask.typed.is_empty() => {
+                    if let Some(c) = ask.checked.get_mut(ask.selected) {
+                        *c = !*c;
+                    }
+                }
+                KeyCode::Backspace => {
+                    ask.typed.pop();
+                }
+                KeyCode::Char(c) => ask.typed.push(c),
+                KeyCode::Enter => {
+                    let picked = ask.question.options.iter().zip(&ask.checked);
+                    let answer: Vec<String> = if !ask.typed.is_empty() {
+                        vec![ask.typed.clone()]
+                    } else if ask.question.multiple {
+                        picked
+                            .filter(|(_, c)| **c)
+                            .map(|(o, _)| o.clone())
+                            .collect()
+                    } else {
+                        ask.question
+                            .options
+                            .get(ask.selected)
+                            .cloned()
+                            .into_iter()
+                            .collect()
+                    };
+                    if !answer.is_empty() {
+                        if let Some(reply) = ask.reply.take() {
+                            let _ = reply.send(Some(answer));
+                        }
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    app.overlays.push(overlay);
+}

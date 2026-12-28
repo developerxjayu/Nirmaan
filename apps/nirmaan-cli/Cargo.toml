@@ -1,0 +1,23 @@
+[package]
+name = "nirmaan-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "nirmaan"
+path = "src/main.rs"
+
+[dependencies]
+nirmaan-agent.workspace = true
+nirmaan-core.workspace = true
+nirmaan-permissions.workspace = true
+nirmaan-providers.workspace = true
+nirmaan-store.workspace = true
+nirmaan-tools.workspace = true
+nirmaan-tui.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+clap.workspace = true
+dirs.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

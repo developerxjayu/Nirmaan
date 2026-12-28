@@ -307,12 +307,16 @@ async fn cancelling_stops_the_command_and_keeps_history_valid() {
         json!({"path": "never", "content": ""}),
     ));
     let cancel = setup.cancel.clone();
+    let queue = setup.follow_ups.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(500)).await;
+        queue.lock().unwrap().push_back("then deploy".into());
         cancel.cancel();
     });
     let run = setup.run("wait", script(vec![Ok(both)])).await;
     assert_eq!(run.outcome, Outcome::Cancelled);
+    // A message queued during an interrupted run is not silently used up.
+    assert_eq!(setup.follow_ups.lock().unwrap().len(), 1);
     assert!(!setup.root().join("never").exists());
     let saved = setup.store.messages(&setup.session).unwrap();
     assert_eq!(saved.last().unwrap().blocks.len(), 2);

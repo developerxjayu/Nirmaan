@@ -1,11 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/*"]
+members = ["crates/*", "apps/*"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-repository = "https://github.com/developerxjayu/Nirmaan"
 
 [workspace.dependencies]
 nirmaan-core = { path = "crates/nirmaan-core" }
@@ -14,6 +13,7 @@ nirmaan-tools = { path = "crates/nirmaan-tools" }
 nirmaan-providers = { path = "crates/nirmaan-providers" }
 nirmaan-store = { path = "crates/nirmaan-store" }
 nirmaan-agent = { path = "crates/nirmaan-agent" }
+nirmaan-tui = { path = "apps/nirmaan-tui" }
 
 anyhow = "1"
 async-trait = "0.1"

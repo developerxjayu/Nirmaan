@@ -1,0 +1,252 @@
+use std::collections::HashSet;
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use clap::{Parser, Subcommand};
+use nirmaan_agent::{tools, Engine, FollowUps, Task};
+use nirmaan_core::config::{config_path, database_path, Config};
+use nirmaan_core::{Approval, Event, Interactor, Mode, Outcome, Profile, Question};
+use nirmaan_permissions::Workspace;
+use nirmaan_providers::connect;
+use nirmaan_store::Store;
+use nirmaan_tools::{CancellationToken, ToolContext};
+
+/// A terminal coding agent.
+#[derive(Parser)]
+#[command(name = "nirmaan", version)]
+struct Cli {
+    /// Project directory (default: the current one, unless it is home or a system directory)
+    #[arg(long, global = true)]
+    workspace: Option<PathBuf>,
+    /// Model as provider/id, overriding the configuration
+    #[arg(long, global = true)]
+    model: Option<String>,
+    /// Reopen the most recent session of this workspace
+    #[arg(long = "continue")]
+    resume_latest: bool,
+    /// Reopen a session by id
+    #[arg(long)]
+    resume: Option<String>,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run one task without the interface
+    Run {
+        prompt: String,
+        #[arg(long)]
+        mode: Option<Mode>,
+        #[arg(long)]
+        permissions: Option<Profile>,
+        /// Print every event as a JSON line
+        #[arg(long)]
+        json: bool,
+    },
+    /// List saved sessions
+    Sessions,
+}
+
+/// Asks on the terminal; without one, everything that needs approval is refused.
+struct Console;
+
+fn read_line(prompt: String) -> Option<String> {
+    if !std::io::stdin().is_terminal() {
+        return None;
+    }
+    eprint!("{prompt}");
+    std::io::stderr().flush().ok()?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line).ok()?;
+    Some(line.trim().to_string())
+}
+
+/// Strip control characters so output cannot drive the terminal.
+fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
+#[async_trait]
+impl Interactor for Console {
+    async fn approve(&self, action: &str) -> Approval {
+        let question = format!(
+            "\n{}\nAllow? [y]es / [a]lways this session / [N]o: ",
+            printable(action)
+        );
+        let answer = tokio::task::spawn_blocking(move || read_line(question))
+            .await
+            .ok()
+            .flatten();
+        match answer.as_deref() {
+            Some("y" | "yes") => Approval::Once,
+            Some("a" | "always") => Approval::Session,
+            _ => Approval::Deny,
+        }
+    }
+
+    async fn ask(&self, q: Question) -> Option<Vec<String>> {
+        let mut prompt = format!("\n{}\n", printable(&q.text));
+        for (i, option) in q.options.iter().enumerate() {
+            prompt.push_str(&format!("  {}. {}\n", i + 1, printable(option)));
+        }
+        prompt.push_str("> ");
+        let answer = tokio::task::spawn_blocking(move || read_line(prompt))
+            .await
+            .ok()??;
+        let picked = answer
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| q.options.get(n.checked_sub(1)?).cloned());
+        (!answer.is_empty()).then(|| vec![picked.unwrap_or(answer)])
+    }
+}
+
+fn workspace(explicit: Option<PathBuf>) -> Result<Option<Workspace>> {
+    match explicit {
+        Some(path) => Workspace::open(&path).map(Some).map_err(anyhow::Error::msg),
+        None => {
+            let cwd = std::env::current_dir().context("cannot read the current directory")?;
+            Ok(Workspace::detect(&cwd, dirs::home_dir().as_deref()))
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let path = config_path();
+    let mut config = Config::load(&path)?;
+    if let Some(model) = cli.model {
+        config.model = model;
+    }
+    let (store, notice) = Store::open(&database_path())?;
+    let store = Arc::new(store);
+    let workspace = workspace(cli.workspace)?;
+
+    match cli.command {
+        Some(Command::Sessions) => {
+            for s in store.sessions("")? {
+                let at = s.workspace.unwrap_or_else(|| "chat".into());
+                println!("{}  {}  [{at}]", s.id, printable(&s.title));
+            }
+        }
+        Some(Command::Run {
+            prompt,
+            mode,
+            permissions,
+            json,
+        }) => {
+            if let Some(note) = notice {
+                eprintln!("{note}");
+            }
+            let outcome =
+                headless(config, store, workspace, prompt, mode, permissions, json).await?;
+            if outcome != Outcome::Completed {
+                std::process::exit(1);
+            }
+        }
+        None => {
+            anyhow::ensure!(
+                std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+                "the interface needs a terminal; use `nirmaan run \"…\"` in scripts"
+            );
+            let resume = match (cli.resume, cli.resume_latest) {
+                (Some(id), _) => Some(id),
+                (None, true) => {
+                    let here = workspace
+                        .as_ref()
+                        .map(|w| w.root().to_string_lossy().into_owned());
+                    store
+                        .sessions("")?
+                        .into_iter()
+                        .find(|s| s.workspace == here)
+                        .map(|s| s.id)
+                }
+                (None, false) => None,
+            };
+            nirmaan_tui::run(nirmaan_tui::Options {
+                config,
+                config_path: path,
+                store,
+                workspace,
+                resume,
+                notice,
+            })
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn headless(
+    config: Config,
+    store: Arc<Store>,
+    workspace: Option<Workspace>,
+    prompt: String,
+    mode: Option<Mode>,
+    permissions: Option<Profile>,
+    json: bool,
+) -> Result<Outcome> {
+    let (provider, model) = config.active()?;
+    let provider = connect(provider, model)?;
+    let session = store.create_session(workspace.as_ref().map(|w| w.root()))?;
+    let cancel = CancellationToken::new();
+    let interrupt = cancel.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            interrupt.cancel();
+        }
+    });
+    let engine = Engine {
+        provider: Arc::from(provider),
+        tools: Arc::new(tools(store.clone())),
+        store,
+        limits: config.limits.clone(),
+        retry_base: Duration::from_secs(1),
+    };
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let task = Task {
+        session,
+        prompt,
+        context: ToolContext {
+            workspace,
+            mode: mode.unwrap_or(config.mode),
+            profile: permissions.unwrap_or(config.permissions),
+            interactor: Arc::new(Console),
+            cancel,
+            command_timeout: Duration::from_secs(config.limits.command_timeout_secs),
+            secret_envs: config.secret_envs(),
+            approvals: Arc::new(Mutex::new(HashSet::new())),
+        },
+        follow_ups: FollowUps::default(),
+        events,
+    };
+    let running = tokio::spawn(async move { engine.run(task).await });
+    while let Some(event) = received.recv().await {
+        if json {
+            println!("{}", serde_json::to_string(&event)?);
+            continue;
+        }
+        match event {
+            Event::Message { text } => println!("{}", printable(&text)),
+            Event::ToolStarted { title, .. } => eprintln!("• {}", printable(&title)),
+            Event::ToolFinished {
+                ok: false, output, ..
+            } => eprintln!(
+                "  failed: {}",
+                printable(output.lines().next().unwrap_or(""))
+            ),
+            Event::Retry { reason, .. } => eprintln!("• retrying: {}", printable(&reason)),
+            Event::TaskFinished { summary, .. } => eprintln!("\n{}", printable(&summary)),
+            _ => {}
+        }
+    }
+    Ok(running.await?)
+}

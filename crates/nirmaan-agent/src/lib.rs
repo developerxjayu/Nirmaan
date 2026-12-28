@@ -314,7 +314,10 @@ impl Engine {
                     is_error,
                 });
             }
-            results.extend(self.take_follow_ups(task));
+            // After an interrupt they stay queued for the user to decide.
+            if !ctx.cancel.is_cancelled() {
+                results.extend(self.take_follow_ups(task));
+            }
             let message = Message {
                 role: Role::User,
                 blocks: results,

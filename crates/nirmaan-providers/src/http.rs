@@ -37,9 +37,7 @@ impl Http {
             ),
             None => None,
         };
-        let loopback = ["http://localhost", "http://127.0.0.1", "http://[::1]"]
-            .iter()
-            .any(|p| base.starts_with(p));
+        let loopback = is_loopback(&base);
         if key.is_some() && !loopback && !base.starts_with("https://") {
             return Err(ProviderError::Config(
                 "refusing to send an API key over unencrypted HTTP".into(),
@@ -136,6 +134,15 @@ impl Http {
     }
 }
 
+/// Plain HTTP to this machine. The host is parsed, so that
+/// `localhost.example.com` does not count.
+fn is_loopback(base: &str) -> bool {
+    reqwest::Url::parse(base).is_ok_and(|url| {
+        url.scheme() == "http"
+            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+    })
+}
+
 fn classify(
     status: StatusCode,
     body: &str,
@@ -171,5 +178,21 @@ pub(crate) fn arguments(raw: &str) -> Value {
     match serde_json::from_str::<Value>(raw) {
         Ok(value @ Value::Object(_)) => value,
         _ => serde_json::json!({ "_invalid_arguments": raw }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_loopback;
+
+    #[test]
+    fn only_this_machine_counts_as_loopback() {
+        assert!(is_loopback("http://localhost:11434/v1"));
+        assert!(is_loopback("http://127.0.0.1:8000"));
+        assert!(is_loopback("http://[::1]:8000/v1"));
+        assert!(!is_loopback("http://localhost.example.com/v1"));
+        assert!(!is_loopback("http://127.0.0.1.example.com/v1"));
+        assert!(!is_loopback("http://localhost@example.com/v1"));
+        assert!(!is_loopback("https://localhost/v1"));
     }
 }

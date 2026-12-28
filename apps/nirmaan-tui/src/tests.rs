@@ -1,0 +1,206 @@
+//! Renders the real app to an off-screen terminal.
+
+use std::sync::Arc;
+
+use nirmaan_core::config::Config;
+use nirmaan_core::{Event, Outcome};
+use nirmaan_permissions::Workspace;
+use nirmaan_store::Store;
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{Event as Term, KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Terminal;
+use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::oneshot;
+
+use crate::app::Request;
+use crate::{view, App, Options};
+
+fn app(dir: &std::path::Path) -> App {
+    let (store, _) = Store::open(&dir.join("state/n.db")).unwrap();
+    App::new(
+        Options {
+            config: Config::default(),
+            config_path: dir.join("state/config.toml"),
+            store: Arc::new(store),
+            workspace: Some(Workspace::open(dir).unwrap()),
+            resume: None,
+            notice: None,
+        },
+        unbounded_channel().0,
+        unbounded_channel().0,
+    )
+    .unwrap()
+}
+
+fn screen(app: &mut App, w: u16, h: u16) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal.draw(|f| view::draw(f, app)).unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    (0..h)
+        .map(|y| (0..w).map(|x| buffer[(x, y)].symbol()).collect())
+        .collect()
+}
+
+fn press(app: &mut App, code: KeyCode) {
+    app.on_terminal(Term::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+}
+
+fn find<'a>(lines: &'a [String], needle: &str) -> &'a String {
+    lines
+        .iter()
+        .find(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("`{needle}` not shown:\n{}", lines.join("\n")))
+}
+
+fn column(line: &str, needle: &str) -> usize {
+    line[..line.find(needle).unwrap()].chars().count()
+}
+
+#[test]
+fn welcome_columns_line_up_and_narrow_screens_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    let lines = screen(&mut app, 80, 24);
+    let a = column(find(&lines, "/help "), "Show commands");
+    let b = column(find(&lines, "/permissions "), "Choose what");
+    assert_eq!(a, b);
+    find(&lines, "Mode: build (balanced)");
+    for (w, h) in [(30, 10), (12, 6), (5, 3)] {
+        screen(&mut app, w, h);
+    }
+}
+
+#[test]
+fn slash_menu_filters_and_opens_a_submenu() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    for c in "/mo".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    let lines = screen(&mut app, 90, 24);
+    find(&lines, "› /model");
+    find(&lines, "/mode ");
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    find(&screen(&mut app, 90, 24), "Agent mode");
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.overlays.is_empty());
+    find(&screen(&mut app, 90, 24), "Mode: build");
+}
+
+#[test]
+fn left_arrow_edits_text_but_opens_sessions_when_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    press(&mut app, KeyCode::Char('a'));
+    press(&mut app, KeyCode::Left);
+    assert!(app.sidebar.is_none() && app.cursor == 0);
+    press(&mut app, KeyCode::Delete);
+    press(&mut app, KeyCode::Left);
+    assert!(app.sidebar.is_some());
+    let lines = screen(&mut app, 80, 20);
+    find(&lines, "Sessions");
+    find(&lines, "Ask anything");
+}
+
+#[test]
+fn activity_card_expands_to_events_and_details() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    app.apply(Event::TaskStarted {
+        prompt: "build a site".into(),
+    });
+    app.apply(Event::ToolStarted {
+        id: "1".into(),
+        title: "Run npm run build".into(),
+        detail: "npm run build".into(),
+    });
+    let collapsed = screen(&mut app, 80, 24);
+    find(&collapsed, "▸ Working for");
+    assert!(!collapsed.iter().any(|l| l.contains("npm run build")));
+
+    app.on_terminal(Term::Key(KeyEvent::new(
+        KeyCode::Char('o'),
+        KeyModifiers::CONTROL,
+    )));
+    find(&screen(&mut app, 80, 24), "◉ Run npm run build");
+
+    app.apply(Event::ToolFinished {
+        id: "1".into(),
+        ok: false,
+        output: "exit code: 1\u{1b}[2J".into(),
+        elapsed_ms: 1200,
+    });
+    app.apply(Event::Message {
+        text: "The build failed.".into(),
+    });
+    app.apply(Event::TaskFinished {
+        outcome: Outcome::Completed,
+        summary: "No files were changed.".into(),
+    });
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    let lines = screen(&mut app, 80, 30);
+    find(&lines, "✗ Run npm run build");
+    find(&lines, "exit code: 1[2J");
+    find(&lines, "The build failed.");
+    assert!(!lines.concat().contains('\u{1b}'));
+}
+
+#[tokio::test]
+async fn approval_dialog_shows_the_command_and_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    let (reply, mut answer) = oneshot::channel();
+    app.on_request(Request::Approve("Run: rm old.txt".into(), reply));
+    find(&screen(&mut app, 60, 20), "Run: rm old.txt");
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(answer.try_recv().unwrap(), nirmaan_core::Approval::Deny);
+}
+
+#[tokio::test]
+async fn typing_in_progress_cannot_approve_a_dialog() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    let (reply, mut answer) = oneshot::channel();
+    app.on_request(Request::Approve("Run: rm -r build".into(), reply));
+    for c in "yay".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Enter);
+    assert!(answer.try_recv().is_err(), "leftover typing approved it");
+    // Once the keyboard has been quiet, the same keys work.
+    app.guard = None;
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(answer.try_recv().unwrap(), nirmaan_core::Approval::Once);
+}
+
+#[test]
+fn a_fully_typed_command_wins_over_a_longer_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    for c in "/mode".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Enter);
+    find(&screen(&mut app, 90, 24), "Agent mode");
+}
+
+#[test]
+fn an_interrupted_run_hands_queued_messages_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    app.follow_ups
+        .lock()
+        .unwrap()
+        .push_back("then deploy".into());
+    app.apply(Event::TaskFinished {
+        outcome: Outcome::Cancelled,
+        summary: "Interrupted by you.".into(),
+    });
+    assert!(app.follow_ups.lock().unwrap().is_empty());
+    assert_eq!(app.input.iter().collect::<String>(), "then deploy");
+}

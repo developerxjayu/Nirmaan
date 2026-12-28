@@ -1,0 +1,20 @@
+[package]
+name = "nirmaan-tui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nirmaan-agent.workspace = true
+nirmaan-core.workspace = true
+nirmaan-permissions.workspace = true
+nirmaan-providers.workspace = true
+nirmaan-store.workspace = true
+nirmaan-tools.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+ratatui.workspace = true
+tokio.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
