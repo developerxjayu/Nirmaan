@@ -59,6 +59,7 @@ pub enum Act {
     DeleteNote(i64),
     Unqueue(usize),
     Limit(usize),
+    Verify,
     Motion,
 }
 
@@ -185,6 +186,9 @@ const LIMITS: [&str; 6] = [
     "Command timeout (seconds)",
     "Context budget (tokens)",
 ];
+/// Rows after the numeric limits.
+const VERIFY_ROW: usize = LIMITS.len();
+const MOTION_ROW: usize = LIMITS.len() + 1;
 
 fn limit(app: &mut App, index: usize, set: Option<u64>) -> u64 {
     let l = &mut app.config.limits;
@@ -219,12 +223,17 @@ fn config_menu(app: &mut App) -> Menu {
             (name.to_string(), value, Act::Limit(i))
         })
         .collect();
-    let motion = if app.config.reduced_motion {
-        "on"
-    } else {
-        "off"
-    };
-    items.push(("Reduced motion".into(), motion.into(), Act::Motion));
+    let on = |value: bool| if value { "on" } else { "off" };
+    items.push((
+        "Check unverified changes".into(),
+        on(app.config.limits.verify_changes).into(),
+        Act::Verify,
+    ));
+    items.push((
+        "Reduced motion".into(),
+        on(app.config.reduced_motion).into(),
+        Act::Motion,
+    ));
     Menu::new("Agent configuration", items)
 }
 
@@ -655,10 +664,15 @@ fn choose(app: &mut App, act: Act) {
                 Field::Limit(index),
             ));
         }
+        Act::Verify => {
+            app.config.limits.verify_changes = !app.config.limits.verify_changes;
+            app.save_config();
+            show_config(app, VERIFY_ROW);
+        }
         Act::Motion => {
             app.config.reduced_motion = !app.config.reduced_motion;
             app.save_config();
-            show_config(app, LIMITS.len());
+            show_config(app, MOTION_ROW);
         }
     }
 }
@@ -757,6 +771,7 @@ pub fn overlay_key(app: &mut App, key: KeyEvent) {
                             Act::AddModel
                                 | Act::ModelSource(_)
                                 | Act::Limit(_)
+                                | Act::Verify
                                 | Act::ConfirmUnrestricted
                         );
                         if parent {

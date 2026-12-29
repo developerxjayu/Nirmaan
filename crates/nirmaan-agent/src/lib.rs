@@ -10,11 +10,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use context::{Budget, Context, Trigger, HARNESS};
+use futures_util::future::join_all;
 use nirmaan_core::config::Limits;
-use nirmaan_core::{Block, Event, Message, Mode, Outcome, Role};
+use nirmaan_core::{Block, Event, Message, Mode, Outcome, PlanStep, Role, StepStatus};
 use nirmaan_providers::{OnText, Provider, ProviderError, Request, Response, StopReason};
 use nirmaan_store::Store;
-use nirmaan_tools::{Registry, ToolContext, ToolError};
+use nirmaan_tools::{Change, Registry, ToolContext, ToolError};
+use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
 
 pub use context::report as context_report;
@@ -27,6 +29,8 @@ pub type FollowUps = Arc<Mutex<VecDeque<String>>>;
 const REPEAT_WARNING: u32 = 3;
 const REPEAT_LIMIT: u32 = 5;
 const ERROR_STREAK_LIMIT: u32 = 8;
+/// Reads run together at most this many at a time.
+const MAX_PARALLEL: usize = 8;
 
 pub struct Engine {
     pub provider: Arc<dyn Provider>,
@@ -79,13 +83,22 @@ impl Evidence {
         !self.changed.is_empty() && !self.checks.iter().any(|(_, ok)| *ok)
     }
 
+    /// Whether something that a build or test could cover was changed.
+    fn changed_code(&self) -> bool {
+        self.changed.iter().any(|path| {
+            ![".md", ".txt", ".rst"]
+                .iter()
+                .any(|end| path.to_lowercase().ends_with(end))
+        })
+    }
+
     fn summary(&self) -> String {
         if self.changed.is_empty() {
             return "No files were changed.".into();
         }
         let files: Vec<&str> = self.changed.iter().map(String::as_str).collect();
         let checks = if self.checks.is_empty() {
-            "No command was run after the last change, so it is unverified.".into()
+            "No build or test was run after the last change, so it is unverified.".into()
         } else {
             let list: Vec<String> = self
                 .checks
@@ -96,6 +109,81 @@ impl Evidence {
         };
         format!("Files changed: {}. {checks}", files.join(", "))
     }
+}
+
+/// Commands that only look. Running one proves nothing about a change.
+fn only_looks(command: &str) -> bool {
+    const LOOKING: &[&str] = &[
+        "cat",
+        "dir",
+        "echo",
+        "find",
+        "grep",
+        "head",
+        "ls",
+        "pwd",
+        "rg",
+        "tail",
+        "type",
+        "wc",
+        "which",
+        "Get-ChildItem",
+        "Get-Content",
+        "Select-String",
+        "Write-Output",
+    ];
+    command
+        .split(['&', ';', '|', '\n'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .all(|part| {
+            let mut words = part.split_whitespace();
+            match words.next().unwrap_or_default() {
+                "git" => matches!(
+                    words.next(),
+                    Some("status" | "diff" | "log" | "branch" | "show")
+                ),
+                first => LOOKING.contains(&first),
+            }
+        })
+}
+
+/// Whether the project has something that could check a change.
+fn has_build(ctx: &ToolContext) -> bool {
+    const MARKERS: &[&str] = &[
+        "Cargo.toml",
+        "package.json",
+        "pyproject.toml",
+        "setup.py",
+        "go.mod",
+        "Makefile",
+        "CMakeLists.txt",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+    ];
+    ctx.workspace
+        .as_ref()
+        .is_some_and(|w| MARKERS.iter().any(|m| w.root().join(m).is_file()))
+}
+
+/// What a run has done so far, for reporting and for noticing lack of progress.
+#[derive(Default)]
+struct Progress {
+    evidence: Evidence,
+    plan: Vec<PlanStep>,
+    error_streak: u32,
+    /// Identical calls that returned identical results.
+    repeats: HashMap<String, u32>,
+    /// Identical changes, as when editing back and forth.
+    changes: HashMap<String, u32>,
+}
+
+struct Finished {
+    content: String,
+    failed: bool,
+    change: Option<Change>,
+    plan: Option<Vec<PlanStep>>,
 }
 
 impl Engine {
@@ -113,13 +201,13 @@ impl Engine {
 
     pub async fn run(&self, task: Task) -> Outcome {
         let (run, prompt) = self.start(task);
-        let mut evidence = Evidence::default();
-        let (outcome, reason) = match self.drive(&run, &prompt, &mut evidence).await {
+        let mut progress = Progress::default();
+        let (outcome, reason) = match self.drive(&run, &prompt, &mut progress).await {
             Ok((outcome, reason)) => (outcome, reason),
             Err(Stop::Cancelled) => (Outcome::Cancelled, "Interrupted by you.".into()),
             Err(Stop::Failed(error)) => (Outcome::Failed, error),
         };
-        let summary = format!("{reason} {}", evidence.summary())
+        let summary = format!("{reason} {}", progress.evidence.summary())
             .trim()
             .to_string();
         self.emit(&run, Event::TaskFinished { outcome, summary });
@@ -196,10 +284,11 @@ impl Engine {
         &self,
         run: &Run,
         prompt: &str,
-        evidence: &mut Evidence,
+        progress: &mut Progress,
     ) -> Result<(Outcome, String), Stop> {
         let ctx = &run.ctx;
         let goal = ctx.mode == Mode::Goal;
+        let acting = goal || ctx.mode == Mode::Build;
         let mut context = self.load(run)?;
         self.emit(
             run,
@@ -218,25 +307,25 @@ impl Engine {
             self.limits.max_steps
         };
         let started = Instant::now();
-        let (mut steps, mut continuations, mut reviews, mut error_streak) = (0, 0, 0, 0);
-        let mut repeats: HashMap<String, u32> = HashMap::new();
+        let (mut steps, mut continuations, mut reviews, mut empty) = (0, 0, 0, 0);
+        let (mut asked_about_plan, mut asked_to_check) = (false, false);
 
         loop {
             if ctx.cancel.is_cancelled() {
                 return Err(Stop::Cancelled);
             }
-            if max_steps > 0 && steps >= max_steps {
-                return Ok((
-                    Outcome::LimitReached,
-                    format!("Stopped at the {max_steps}-step limit."),
-                ));
-            }
             let runtime = self.limits.max_runtime_secs;
-            if runtime > 0 && started.elapsed().as_secs() >= runtime {
-                return Ok((
-                    Outcome::LimitReached,
-                    format!("Stopped at the {runtime}s runtime limit."),
-                ));
+            let limit = if max_steps > 0 && steps >= max_steps {
+                Some(format!("Stopped at the {max_steps}-step limit."))
+            } else if runtime > 0 && started.elapsed().as_secs() >= runtime {
+                Some(format!("Stopped at the {runtime}s runtime limit."))
+            } else {
+                None
+            };
+            if let Some(why) = limit {
+                self.closing_report(run, &mut context, &system, &tools, overhead, &why)
+                    .await?;
+                return Ok((Outcome::LimitReached, why));
             }
             self.compact(run, &mut context, overhead, Trigger::Auto)
                 .await?;
@@ -246,7 +335,10 @@ impl Engine {
             steps += 1;
             let text = response.message.text();
             let calls = response.message.tool_uses();
-            if !response.message.blocks.is_empty() {
+            let silent = calls.is_empty()
+                && text.trim().is_empty()
+                && !matches!(response.stop, StopReason::Refusal | StopReason::MaxTokens);
+            if !silent && !response.message.blocks.is_empty() {
                 self.record(run, &mut context, response.message)?;
             }
             self.emit(
@@ -258,6 +350,22 @@ impl Engine {
                     window: self.limits.context_tokens,
                 },
             );
+            if silent {
+                // Nothing at all is not an answer.
+                empty += 1;
+                if empty > 1 {
+                    return Ok((
+                        Outcome::Failed,
+                        "The model returned an empty reply twice.".into(),
+                    ));
+                }
+                let nudge = format!(
+                    "{HARNESS} Your reply was empty. Continue the task or give your final answer."
+                );
+                self.record(run, &mut context, Message::user(nudge))?;
+                continue;
+            }
+            empty = 0;
             if !text.is_empty() {
                 self.emit(run, Event::Message { text });
             }
@@ -269,28 +377,46 @@ impl Engine {
                 let mut next = Vec::new();
                 if response.stop == StopReason::MaxTokens && continuations < 2 {
                     continuations += 1;
-                    next.push(Block::Text {
-                        text: format!("{HARNESS} Continue from where you stopped."),
-                    });
+                    next.push(format!("{HARNESS} Continue from where you stopped."));
                 }
-                next.extend(self.take_follow_ups(run));
-                // In goal mode, "done" is checked once, and again if nothing was run.
-                if next.is_empty()
-                    && goal
-                    && (reviews == 0 || (reviews == 1 && evidence.unverified()))
-                {
-                    reviews += 1;
-                    self.emit(
-                        run,
-                        Event::Status {
-                            text: "Checking the result against the objective".into(),
-                        },
-                    );
-                    next.push(Block::Text {
-                        text: prompt::goal_review(evidence.unverified()),
-                    });
+                let mut blocks = self.take_follow_ups(run);
+                if next.is_empty() && blocks.is_empty() {
+                    let unfinished: Vec<&str> = progress
+                        .plan
+                        .iter()
+                        .filter(|s| s.status != StepStatus::Done)
+                        .map(|s| s.title.as_str())
+                        .collect();
+                    // In goal mode, "done" is checked once, and again if nothing was run.
+                    if goal && (reviews == 0 || (reviews == 1 && progress.evidence.unverified())) {
+                        reviews += 1;
+                        self.status(run, "Checking the result against the objective");
+                        next.push(prompt::goal_review(progress.evidence.unverified()));
+                    } else if acting && !asked_about_plan && !unfinished.is_empty() {
+                        asked_about_plan = true;
+                        self.status(run, "Plan steps are still open");
+                        next.push(format!(
+                            "{HARNESS} Your plan still has unfinished steps: {}. Finish them, or \
+                             update the plan and say why they are not needed or what blocks them.",
+                            unfinished.join("; ")
+                        ));
+                    } else if ctx.mode == Mode::Build
+                        && self.limits.verify_changes
+                        && !asked_to_check
+                        && progress.evidence.checks.is_empty()
+                        && progress.evidence.changed_code()
+                        && has_build(ctx)
+                    {
+                        asked_to_check = true;
+                        self.status(run, "Nothing was run to check the change");
+                        next.push(format!(
+                            "{HARNESS} You changed files and ran nothing to check them. Run the \
+                             project's build or tests, or say why that is not possible."
+                        ));
+                    }
                 }
-                if next.is_empty() {
+                blocks.splice(0..0, next.into_iter().map(|text| Block::Text { text }));
+                if blocks.is_empty() {
                     return Ok(match response.stop {
                         StopReason::MaxTokens => (
                             Outcome::LimitReached,
@@ -301,91 +427,14 @@ impl Engine {
                 }
                 let message = Message {
                     role: Role::User,
-                    blocks: next,
+                    blocks,
                 };
                 self.record(run, &mut context, message)?;
                 continue;
             }
 
-            let mut results = Vec::new();
-            let mut stalled = false;
-            for (id, name, input) in calls {
-                if ctx.cancel.is_cancelled() {
-                    results.push(Block::ToolResult {
-                        id,
-                        content: "Not run: the user interrupted.".into(),
-                        is_error: true,
-                    });
-                    continue;
-                }
-                self.emit(
-                    run,
-                    Event::ToolStarted {
-                        id: id.clone(),
-                        title: self.tools.title(&name, &input),
-                        detail: serde_json::to_string_pretty(&input).unwrap_or_default(),
-                    },
-                );
-                let clock = Instant::now();
-                let signature = format!("{name}\u{0}{input}");
-                let command = input["command"].as_str().map(String::from);
-                let (mut content, is_error, change, plan) =
-                    match self.tools.execute(&name, input, ctx).await {
-                        Ok(out) => (out.content, out.failed, out.change, out.plan),
-                        Err(ToolError::Cancelled) => (
-                            "Interrupted by the user before finishing.".into(),
-                            true,
-                            None,
-                            None,
-                        ),
-                        Err(error) => (error.to_string(), true, None, None),
-                    };
-                self.emit(
-                    run,
-                    Event::ToolFinished {
-                        id: id.clone(),
-                        ok: !is_error,
-                        output: content.clone(),
-                        elapsed_ms: clock.elapsed().as_millis() as u64,
-                    },
-                );
-                if let Some(steps) = plan {
-                    self.emit(run, Event::PlanUpdated { steps });
-                }
-                if let (false, Some(command)) = (is_error, &command) {
-                    evidence.checks.push((command.clone(), true));
-                } else if let (true, Some(command)) = (is_error, &command) {
-                    evidence.checks.push((command.clone(), false));
-                }
-                if let Some(change) = change {
-                    evidence.changed.insert(change.path.clone());
-                    evidence.checks.clear();
-                    // A real change is progress, so earlier repeats no longer count.
-                    repeats.clear();
-                    self.emit(
-                        run,
-                        Event::FileChanged {
-                            path: change.path,
-                            kind: change.kind.into(),
-                            diff: change.diff,
-                        },
-                    );
-                }
-                error_streak = if is_error { error_streak + 1 } else { 0 };
-                let seen = repeats
-                    .entry(format!("{signature}\u{0}{content}"))
-                    .or_insert(0);
-                *seen += 1;
-                if *seen >= REPEAT_WARNING {
-                    content.push_str("\n\n[Nirmaan: this exact call has returned this exact result several times. Change approach, or explain what is blocking you.]");
-                }
-                stalled |= *seen >= REPEAT_LIMIT || error_streak >= ERROR_STREAK_LIMIT;
-                results.push(Block::ToolResult {
-                    id,
-                    content,
-                    is_error,
-                });
-            }
+            continuations = 0;
+            let (mut results, stalled) = self.run_calls(run, calls, progress).await;
             // After an interrupt they stay queued for the user to decide.
             if !ctx.cancel.is_cancelled() {
                 results.extend(self.take_follow_ups(run));
@@ -405,6 +454,216 @@ impl Engine {
                 ));
             }
         }
+    }
+
+    /// Run one reply's tool calls. Reads run together; everything else runs
+    /// alone and in order. Returns the results and whether progress stalled.
+    async fn run_calls(
+        &self,
+        run: &Run,
+        calls: Vec<(String, String, Value)>,
+        progress: &mut Progress,
+    ) -> (Vec<Block>, bool) {
+        let mut results = Vec::new();
+        let mut stalled = false;
+        let mut calls = calls.into_iter().peekable();
+        while let Some(first) = calls.next() {
+            let parallel = self.tools.is_parallel(&first.1);
+            let mut group = vec![first];
+            while parallel && group.len() < MAX_PARALLEL {
+                match calls.next_if(|c| self.tools.is_parallel(&c.1)) {
+                    Some(call) => group.push(call),
+                    None => break,
+                }
+            }
+            if run.ctx.cancel.is_cancelled() {
+                results.extend(group.into_iter().map(|(id, ..)| Block::ToolResult {
+                    id,
+                    content: "Not run: the user interrupted.".into(),
+                    is_error: true,
+                }));
+                continue;
+            }
+            for (id, name, input) in &group {
+                self.emit(
+                    run,
+                    Event::ToolStarted {
+                        id: id.clone(),
+                        title: self.tools.title(name, input),
+                        detail: serde_json::to_string_pretty(input).unwrap_or_default(),
+                    },
+                );
+            }
+            let done = join_all(
+                group
+                    .iter()
+                    .map(|(id, name, input)| self.run_call(run, id, name, input)),
+            )
+            .await;
+            for ((id, name, input), finished) in group.into_iter().zip(done) {
+                let (block, stuck) = self.note(run, progress, id, &name, &input, finished);
+                stalled |= stuck;
+                results.push(block);
+            }
+        }
+        (results, stalled)
+    }
+
+    async fn run_call(&self, run: &Run, id: &str, name: &str, input: &Value) -> Finished {
+        let clock = Instant::now();
+        let finished = match self.tools.execute(name, input.clone(), &run.ctx).await {
+            Ok(out) => Finished {
+                content: out.content,
+                failed: out.failed,
+                change: out.change,
+                plan: out.plan,
+            },
+            Err(error) => Finished {
+                content: match error {
+                    ToolError::Cancelled => "Interrupted by the user before finishing.".into(),
+                    error => error.to_string(),
+                },
+                failed: true,
+                change: None,
+                plan: None,
+            },
+        };
+        self.emit(
+            run,
+            Event::ToolFinished {
+                id: id.into(),
+                ok: !finished.failed,
+                output: finished.content.clone(),
+                elapsed_ms: clock.elapsed().as_millis() as u64,
+            },
+        );
+        finished
+    }
+
+    /// Record what a call did. Returns its result and whether progress stalled.
+    fn note(
+        &self,
+        run: &Run,
+        progress: &mut Progress,
+        id: String,
+        name: &str,
+        input: &Value,
+        finished: Finished,
+    ) -> (Block, bool) {
+        let Finished {
+            mut content,
+            failed,
+            change,
+            plan,
+        } = finished;
+        let signature = format!("{name}\u{0}{input}\u{0}{content}");
+        let mut stalled = false;
+        if let Some(steps) = plan {
+            progress.plan = steps.clone();
+            self.emit(run, Event::PlanUpdated { steps });
+        }
+        if let Some(command) = input["command"].as_str() {
+            if name == "run_command" && !only_looks(command) {
+                progress.evidence.checks.push((command.into(), !failed));
+            }
+        }
+        if let Some(change) = change {
+            progress.evidence.changed.insert(change.path.clone());
+            progress.evidence.checks.clear();
+            // A real change is progress, so earlier repeats no longer count.
+            progress.repeats.clear();
+            let times = progress
+                .changes
+                .entry(format!("{}\u{0}{}", change.path, change.diff))
+                .or_insert(0);
+            *times += 1;
+            if *times >= REPEAT_WARNING {
+                content.push_str(&format!(
+                    "\n\n{HARNESS} You have made this exact change to {} {times} times. You are \
+                     going back and forth; stop and reconsider.",
+                    change.path
+                ));
+            }
+            stalled |= *times >= REPEAT_LIMIT;
+            self.emit(
+                run,
+                Event::FileChanged {
+                    path: change.path,
+                    kind: change.kind.into(),
+                    diff: change.diff,
+                },
+            );
+        }
+        progress.error_streak = if failed { progress.error_streak + 1 } else { 0 };
+        let seen = progress.repeats.entry(signature).or_insert(0);
+        *seen += 1;
+        if *seen >= REPEAT_WARNING {
+            content.push_str(&format!(
+                "\n\n{HARNESS} This exact call has returned this exact result several times. \
+                 Change approach, or explain what is blocking you."
+            ));
+        }
+        stalled |= *seen >= REPEAT_LIMIT || progress.error_streak >= ERROR_STREAK_LIMIT;
+        let block = Block::ToolResult {
+            id,
+            content,
+            is_error: failed,
+        };
+        (block, stalled)
+    }
+
+    /// At a limit, spend one more reply on where things stand instead of
+    /// stopping silently.
+    async fn closing_report(
+        &self,
+        run: &Run,
+        context: &mut Context,
+        system: &str,
+        tools: &[nirmaan_core::ToolSpec],
+        overhead: usize,
+        why: &str,
+    ) -> Result<(), Stop> {
+        self.status(run, &format!("{why} Asking for a closing report."));
+        let ask = format!(
+            "{HARNESS} {why} No more tools will run. Report what is done, what you verified, what \
+             remains and the next step."
+        );
+        self.record(run, context, Message::user(ask))?;
+        let response = match self.turn(run, context, system, tools, overhead).await {
+            Ok(response) => response,
+            Err(Stop::Cancelled) => return Err(Stop::Cancelled),
+            // The limit is the outcome either way.
+            Err(Stop::Failed(_)) => return Ok(()),
+        };
+        let text = response.message.text();
+        let refused: Vec<Block> = response
+            .message
+            .tool_uses()
+            .into_iter()
+            .map(|(id, ..)| Block::ToolResult {
+                id,
+                content: "Not run: the limit was reached.".into(),
+                is_error: true,
+            })
+            .collect();
+        if !response.message.blocks.is_empty() {
+            self.record(run, context, response.message)?;
+        }
+        if !refused.is_empty() {
+            let message = Message {
+                role: Role::User,
+                blocks: refused,
+            };
+            self.record(run, context, message)?;
+        }
+        if !text.is_empty() {
+            self.emit(run, Event::Message { text });
+        }
+        Ok(())
+    }
+
+    fn status(&self, run: &Run, text: &str) {
+        self.emit(run, Event::Status { text: text.into() });
     }
 
     /// The next reply, shrinking the context if the provider says it is too long.

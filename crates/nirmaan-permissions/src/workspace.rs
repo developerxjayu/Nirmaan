@@ -91,9 +91,24 @@ fn is_system_dir(path: &Path) -> bool {
         "/sys",
         "/System",
         "/private/etc",
+        // Android, and the Termux installation itself.
+        "/system",
+        "/vendor",
+        "/data/data/com.termux/files/usr",
     ];
     const EXACT: &[&str] = &[
-        "/var", "/opt", "/tmp", "/home", "/Users", "/root", "/private", "/Library",
+        "/var",
+        "/opt",
+        "/tmp",
+        "/home",
+        "/Users",
+        "/root",
+        "/private",
+        "/Library",
+        "/data",
+        "/storage",
+        "/storage/emulated",
+        "/storage/emulated/0",
     ];
     TREES.iter().any(|t| path.starts_with(t)) || EXACT.iter().any(|e| path == Path::new(e))
 }

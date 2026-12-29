@@ -1,3 +1,6 @@
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use nirmaan_core::Mode;
 use nirmaan_store::Store;
 use nirmaan_tools::ToolContext;
@@ -8,6 +11,7 @@ pub(crate) fn system(ctx: &ToolContext, store: &Store) -> String {
     let mut out = String::from(
         "You are Nirmaan, a coding agent working in the user's terminal.\n\
          Look before you change: read the relevant files first. Prefer small, targeted edits.\n\
+         Ask for independent reads together in one reply; they run at the same time.\n\
          After changing code, run the build or tests that exist and read their output.\n\
          When something fails, find the cause before trying again; never repeat a failing call unchanged.\n\
          Report only what tool results show. Say plainly what you did not verify.\n\
@@ -28,11 +32,16 @@ pub(crate) fn system(ctx: &ToolContext, store: &Store) -> String {
         return out;
     };
     out.push_str(&format!(
-        "Operating system: {}. Workspace: {}\n",
+        "Operating system: {}. Date (UTC): {}. Workspace: {}\n",
         std::env::consts::OS,
+        today(),
         workspace.root().display()
     ));
-    for name in ["NIRMAAN.md", "AGENTS.md"] {
+    if let Some(branch) = branch(workspace.root()) {
+        out.push_str(&format!("Git branch: {branch}\n"));
+    }
+    out.push_str(&format!("Top level: {}\n", top_level(workspace.root())));
+    for name in ["NIRMAAN.md", "AGENTS.md", "CLAUDE.md"] {
         // Resolve first so a link cannot pull in a file from elsewhere.
         let Ok(path) = workspace.resolve(name) else {
             continue;
@@ -63,6 +72,71 @@ pub(crate) fn system(ctx: &ToolContext, store: &Store) -> String {
     out
 }
 
+/// The checked-out branch, read from the file so nothing has to run.
+fn branch(root: &Path) -> Option<String> {
+    let head = std::fs::read_to_string(root.join(".git/HEAD")).ok()?;
+    let name = head.trim().strip_prefix("ref: refs/heads/")?;
+    Some(name.chars().take(80).collect())
+}
+
+/// Enough of the layout to know where to look first.
+fn top_level(root: &Path) -> String {
+    let mut names: Vec<String> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let mut name: String = entry
+                .file_name()
+                .to_string_lossy()
+                .chars()
+                .take(80)
+                .collect();
+            if name.starts_with('.') && name != ".github" {
+                return None;
+            }
+            name.retain(|c| !c.is_control());
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                name.push('/');
+            }
+            Some(name)
+        })
+        .collect();
+    if names.is_empty() {
+        return "(empty)".into();
+    }
+    names.sort();
+    let more = names.len().saturating_sub(50);
+    names.truncate(50);
+    let mut out = names.join(", ");
+    if more > 0 {
+        out.push_str(&format!(", and {more} more"));
+    }
+    out
+}
+
+fn today() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    civil(i64::try_from(seconds / 86_400).unwrap_or_default())
+}
+
+/// The calendar date `days` after 1970-01-01 (Howard Hinnant's algorithm).
+fn civil(days: i64) -> String {
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 pub(crate) fn goal_review(unverified: bool) -> String {
     let mut text = format!(
         "{HARNESS} Before finishing, check each success criterion against evidence from tool \
@@ -74,4 +148,19 @@ pub(crate) fn goal_review(unverified: bool) -> String {
         );
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn days_become_dates() {
+        for (days, date) in [
+            (0, "1970-01-01"),
+            (11_016, "2000-02-29"),
+            (20_816, "2026-12-29"),
+            (20_819, "2027-01-01"),
+        ] {
+            assert_eq!(super::civil(days), date);
+        }
+    }
 }

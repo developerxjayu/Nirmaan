@@ -83,6 +83,9 @@ pub struct ReadFile;
 
 #[async_trait]
 impl Tool for ReadFile {
+    fn parallel(&self) -> bool {
+        true
+    }
     fn spec(&self) -> ToolSpec {
         spec(
             "read_file",
@@ -155,6 +158,9 @@ pub struct ListDir;
 
 #[async_trait]
 impl Tool for ListDir {
+    fn parallel(&self) -> bool {
+        true
+    }
     fn spec(&self) -> ToolSpec {
         spec(
             "list_dir",
@@ -201,6 +207,9 @@ pub struct SearchFiles;
 
 #[async_trait]
 impl Tool for SearchFiles {
+    fn parallel(&self) -> bool {
+        true
+    }
     fn spec(&self) -> ToolSpec {
         spec(
             "search_files",

@@ -143,6 +143,8 @@ pub struct Limits {
     pub command_timeout_secs: u64,
     pub context_tokens: usize,
     pub max_output_tokens: u32,
+    /// Ask the agent to check code changes it has not run anything against.
+    pub verify_changes: bool,
 }
 
 impl Default for Limits {
@@ -155,6 +157,7 @@ impl Default for Limits {
             command_timeout_secs: 120,
             context_tokens: 120_000,
             max_output_tokens: 16_000,
+            verify_changes: true,
         }
     }
 }

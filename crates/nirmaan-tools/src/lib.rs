@@ -152,6 +152,11 @@ pub trait Tool: Send + Sync {
         true
     }
 
+    /// Whether it may run at the same time as other such calls.
+    fn parallel(&self) -> bool {
+        false
+    }
+
     /// Whether it needs a project directory.
     fn needs_workspace(&self) -> bool {
         true
@@ -201,6 +206,10 @@ impl Registry {
             .collect()
     }
 
+    pub fn is_parallel(&self, name: &str) -> bool {
+        self.tools.get(name).is_some_and(|t| t.parallel())
+    }
+
     pub fn title(&self, name: &str, input: &Value) -> String {
         match self.tools.get(name) {
             Some(tool) => tool.title(input),
@@ -214,10 +223,25 @@ impl Registry {
         input: Value,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
-        let tool = self
-            .tools
-            .get(name)
-            .ok_or_else(|| ToolError::Invalid(format!("unknown tool `{name}`")))?;
+        let Some(tool) = self.tools.get(name) else {
+            let known: Vec<String> = self
+                .specs(ctx.mode, ctx.workspace.is_some())
+                .into_iter()
+                .map(|t| t.name)
+                .collect();
+            return Err(ToolError::Invalid(format!(
+                "there is no tool `{name}`. Available: {}",
+                known.join(", ")
+            )));
+        };
+        // Set by the provider layer when the arguments did not parse.
+        if input.get("_invalid_arguments").is_some() {
+            return Err(ToolError::Invalid(
+                "the arguments were not valid JSON, usually because the reply was cut off. Send \
+                 the call again with complete JSON, and write a large file in smaller steps."
+                    .into(),
+            ));
+        }
         let policy = Policy {
             mode: ctx.mode,
             profile: ctx.profile,

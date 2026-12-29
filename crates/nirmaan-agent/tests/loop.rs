@@ -77,6 +77,9 @@ impl Interactor for Yes {
     }
 }
 
+/// A command that exits 0 and is not just looking at things.
+const SUCCEEDS: &str = if cfg!(windows) { "exit 0" } else { "true" };
+
 fn say(text: &str) -> Vec<Block> {
     vec![Block::Text { text: text.into() }]
 }
@@ -216,15 +219,34 @@ async fn a_command_after_the_change_counts_as_the_check() {
                     "write_file",
                     json!({"path": "a", "content": "x"}),
                 )),
-                Ok(call("2", "run_command", json!({"command": "echo ok"}))),
+                Ok(call("2", "run_command", json!({"command": SUCCEEDS}))),
             ]),
         )
         .await;
     assert!(
-        run.summary().contains("`echo ok` exited 0"),
+        run.summary().contains(&format!("`{SUCCEEDS}` exited 0")),
         "{}",
         run.summary()
     );
+}
+
+#[tokio::test]
+async fn looking_at_files_does_not_count_as_checking_them() {
+    let setup = Setup::new();
+    let run = setup
+        .run(
+            "make and look",
+            script(vec![
+                Ok(call(
+                    "1",
+                    "write_file",
+                    json!({"path": "a", "content": "x"}),
+                )),
+                Ok(call("2", "run_command", json!({"command": "echo ok"}))),
+            ]),
+        )
+        .await;
+    assert!(run.summary().contains("unverified"), "{}", run.summary());
 }
 
 #[tokio::test]
@@ -541,4 +563,160 @@ async fn usage_is_reported_after_each_reply() {
     assert!(run.events.iter().any(
         |e| matches!(e, Event::Usage { context_tokens, window: 120_000, .. } if *context_tokens > 100)
     ));
+}
+
+fn outputs(events: &[Event]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolFinished { output, .. } => Some(output.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn reads_asked_for_together_run_together_and_answer_in_order() {
+    let setup = Setup::new();
+    for name in ["a", "b", "c"] {
+        std::fs::write(setup.root().join(name), format!("content {name}")).unwrap();
+    }
+    let mut together = Vec::new();
+    for name in ["a", "b", "c"] {
+        together.extend(call(name, "read_file", json!({"path": name})));
+    }
+    let run = setup.run("read", script(vec![Ok(together)])).await;
+    // All three start before any of them finishes.
+    let kinds: Vec<bool> = run
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolStarted { .. } => Some(true),
+            Event::ToolFinished { .. } => Some(false),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds, [true, true, true, false, false, false]);
+    let seen = run.script.seen.lock().unwrap();
+    let results: Vec<&str> = seen[1]
+        .1
+        .last()
+        .unwrap()
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::ToolResult { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, ["content a", "content b", "content c"]);
+}
+
+#[tokio::test]
+async fn an_empty_reply_is_retried_once_and_never_reported_as_success() {
+    let setup = Setup::new();
+    let once = setup.run("hi", script(vec![Ok(vec![])])).await;
+    assert_eq!(once.outcome, Outcome::Completed);
+    assert_eq!(once.script.seen.lock().unwrap().len(), 2);
+
+    let twice = setup.run("hi", script(vec![Ok(vec![]), Ok(vec![])])).await;
+    assert_eq!(twice.outcome, Outcome::Failed);
+    assert!(twice.summary().contains("empty reply"));
+}
+
+#[tokio::test]
+async fn the_step_limit_ends_with_a_report() {
+    let mut setup = Setup::new();
+    setup.limits.max_steps = 2;
+    let run = setup
+        .run(
+            "go",
+            script(vec![
+                Ok(call("1", "list_dir", json!({}))),
+                Ok(call("2", "list_dir", json!({"path": "."}))),
+                Ok(say("Done so far: looked around.")),
+            ]),
+        )
+        .await;
+    assert_eq!(run.outcome, Outcome::LimitReached);
+    assert!(run
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::Message { text } if text.starts_with("Done so far"))));
+    assert_paired(&run.script);
+}
+
+#[tokio::test]
+async fn unchecked_code_changes_in_a_project_are_questioned_once() {
+    let setup = Setup::new();
+    std::fs::write(setup.root().join("Makefile"), "test:\n").unwrap();
+    let write = Ok(call(
+        "1",
+        "write_file",
+        json!({"path": "main.c", "content": "int x;"}),
+    ));
+    let run = setup.run("change it", script(vec![write])).await;
+    assert_eq!(run.outcome, Outcome::Completed);
+    let seen = run.script.seen.lock().unwrap();
+    // The write, the first "Done.", and one reply to the question.
+    assert_eq!(seen.len(), 3);
+    assert!(sent(&seen[2].1).contains("ran nothing to check them"));
+}
+
+#[tokio::test]
+async fn open_plan_steps_are_questioned_once() {
+    let setup = Setup::new();
+    let plan = Ok(call(
+        "1",
+        "update_plan",
+        json!({"steps": [{"title": "Write the tests", "status": "pending"}]}),
+    ));
+    let run = setup.run("do it", script(vec![plan])).await;
+    let seen = run.script.seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert!(sent(&seen[2].1).contains("unfinished steps: Write the tests"));
+}
+
+#[tokio::test]
+async fn editing_back_and_forth_is_stopped() {
+    let setup = Setup::new();
+    std::fs::write(setup.root().join("a"), "one").unwrap();
+    let steps = (0..20)
+        .map(|n| {
+            let (old, new) = if n % 2 == 0 {
+                ("one", "two")
+            } else {
+                ("two", "one")
+            };
+            Ok(call(
+                &n.to_string(),
+                "edit_file",
+                json!({"path": "a", "old": old, "new": new}),
+            ))
+        })
+        .collect();
+    let run = setup.run("flip", script(steps)).await;
+    assert_eq!(run.outcome, Outcome::Stalled);
+    assert!(outputs(&run.events).len() < 12);
+}
+
+#[tokio::test]
+async fn unusable_calls_say_how_to_fix_them() {
+    let setup = Setup::new();
+    let run = setup
+        .run(
+            "go",
+            script(vec![
+                Ok(call("1", "make_coffee", json!({}))),
+                Ok(call(
+                    "2",
+                    "write_file",
+                    json!({"_invalid_arguments": "{\"path\": \"a\", \"cont"}),
+                )),
+            ]),
+        )
+        .await;
+    let outputs = outputs(&run.events);
+    assert!(outputs[0].contains("Available: ") && outputs[0].contains("read_file"));
+    assert!(outputs[1].contains("not valid JSON"));
 }

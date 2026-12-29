@@ -254,6 +254,10 @@ fn unrestricted_needs_a_second_yes_and_motion_can_be_reduced() {
     command(&mut app, "/agent-config");
     press(&mut app, KeyCode::Char('7'));
     press(&mut app, KeyCode::Enter);
+    assert!(!app.config.limits.verify_changes);
+    // The menu stays open on the row just changed.
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
     assert!(app.config.reduced_motion);
     assert!(find(&screen(&mut app, 80, 24), "Reduced motion").contains("on"));
 }
