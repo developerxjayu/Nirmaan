@@ -3,15 +3,27 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 pub struct SessionState {
     /// "Allow for this session" grants.
-    pub approvals: Mutex<HashSet<String>>,
+    pub approvals: Arc<Mutex<HashSet<String>>>,
     /// Held while something is in front of the user, so only one ever is.
-    pub(crate) asking: tokio::sync::Mutex<()>,
+    pub(crate) asking: Arc<tokio::sync::Mutex<()>>,
     pub files: Files,
+}
+
+impl SessionState {
+    /// The same grants and the same one-question-at-a-time rule, but its own
+    /// record of what it has read: another agent's reading is not its own.
+    pub fn for_subagent(&self) -> Self {
+        Self {
+            approvals: self.approvals.clone(),
+            asking: self.asking.clone(),
+            files: Files::default(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -75,8 +87,9 @@ impl Files {
     pub(crate) fn check(&self, path: &Path, current: &str, replace: bool) -> Result<(), String> {
         match self.map().get(path) {
             Some(seen) if seen.digest != digest(current) => Err(
-                "the file changed on disk since you last read it (the user or another process \
-                 edited it). Read it again, then redo your change so nothing is lost."
+                "the file changed on disk since you last read it (the user, a subagent or \
+                 another process edited it). Read it again, then redo your change so nothing \
+                 is lost."
                     .into(),
             ),
             Some(seen) if replace && !seen.whole => Err(

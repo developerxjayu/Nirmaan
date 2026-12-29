@@ -1,189 +1,13 @@
 //! Whole agent runs with a scripted model and real tools.
 
-use std::collections::{HashSet, VecDeque};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+mod common;
+
 use std::time::Duration;
 
-use async_trait::async_trait;
-use nirmaan_agent::{tools, Engine, FollowUps, Task};
-use nirmaan_core::config::Limits;
-use nirmaan_core::{
-    Approval, Block, Event, Interactor, Message, Mode, Outcome, Profile, Question, Role,
-};
-use nirmaan_permissions::Workspace;
-use nirmaan_providers::{
-    ModelInfo, OnText, Provider, ProviderError, Request, Response, StopReason,
-};
-use nirmaan_store::Store;
-use nirmaan_tools::{CancellationToken, ToolContext};
-use serde_json::{json, Value};
-
-type Step = Result<Vec<Block>, ProviderError>;
-
-#[derive(Default)]
-struct Script {
-    steps: Mutex<VecDeque<Step>>,
-    /// Repeated forever once the steps run out.
-    then: Option<Vec<Block>>,
-    seen: Mutex<Vec<(String, Vec<Message>)>>,
-    /// Makes every request for a summary fail.
-    no_summary: bool,
-}
-
-#[async_trait]
-impl Provider for Script {
-    async fn complete(&self, r: Request<'_>, _: OnText<'_>) -> Result<Response, ProviderError> {
-        self.seen
-            .lock()
-            .unwrap()
-            .push((r.system.into(), r.messages.to_vec()));
-        // Requests without tools are the engine asking for a summary.
-        let blocks = if r.tools.is_empty() {
-            if self.no_summary {
-                return Err(ProviderError::Invalid("no summaries today".into()));
-            }
-            say("## Objective\nSUMMARY OF EARLIER WORK")
-        } else {
-            match self.steps.lock().unwrap().pop_front() {
-                Some(step) => step?,
-                None => self.then.clone().unwrap_or_else(|| say("Done.")),
-            }
-        };
-        Ok(Response {
-            message: Message {
-                role: Role::Assistant,
-                blocks,
-            },
-            stop: StopReason::EndTurn,
-            input_tokens: 0,
-            output_tokens: 0,
-        })
-    }
-    async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
-        Ok(vec![])
-    }
-}
-
-struct Yes;
-
-#[async_trait]
-impl Interactor for Yes {
-    async fn approve(&self, _: &str) -> Approval {
-        Approval::Once
-    }
-    async fn ask(&self, _: Question) -> Option<Vec<String>> {
-        None
-    }
-}
-
-/// A command that exits 0 and is not just looking at things.
-const SUCCEEDS: &str = if cfg!(windows) { "exit 0" } else { "true" };
-
-fn say(text: &str) -> Vec<Block> {
-    vec![Block::Text { text: text.into() }]
-}
-
-fn call(id: &str, name: &str, input: Value) -> Vec<Block> {
-    vec![Block::ToolUse {
-        id: id.into(),
-        name: name.into(),
-        input,
-    }]
-}
-
-struct Run {
-    outcome: Outcome,
-    events: Vec<Event>,
-    script: Arc<Script>,
-}
-
-impl Run {
-    fn summary(&self) -> &str {
-        match self.events.last() {
-            Some(Event::TaskFinished { summary, .. }) => summary,
-            other => panic!("no finish event: {other:?}"),
-        }
-    }
-}
-
-struct Setup {
-    store: Arc<Store>,
-    dir: tempfile::TempDir,
-    session: String,
-    mode: Mode,
-    cancel: CancellationToken,
-    follow_ups: FollowUps,
-    limits: Limits,
-}
-
-impl Setup {
-    fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let (store, _) = Store::open(&dir.path().join("state/n.db")).unwrap();
-        let session = store.create_session(None).unwrap();
-        Self {
-            store: Arc::new(store),
-            dir,
-            session,
-            mode: Mode::Build,
-            cancel: CancellationToken::new(),
-            follow_ups: FollowUps::default(),
-            limits: Limits::default(),
-        }
-    }
-
-    fn root(&self) -> &Path {
-        self.dir.path()
-    }
-
-    async fn run(&self, prompt: &str, script: Script) -> Run {
-        let script = Arc::new(script);
-        let engine = Engine {
-            provider: script.clone(),
-            tools: Arc::new(tools(self.store.clone())),
-            store: self.store.clone(),
-            limits: self.limits.clone(),
-            retry_base: Duration::from_millis(1),
-        };
-        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
-        let outcome = engine
-            .run(Task {
-                session: self.session.clone(),
-                prompt: prompt.into(),
-                context: ToolContext {
-                    workspace: Some(Workspace::open(self.root()).unwrap()),
-                    mode: self.mode,
-                    profile: Profile::Balanced,
-                    interactor: Arc::new(Yes),
-                    cancel: self.cancel.clone(),
-                    command_timeout: Duration::from_secs(60),
-                    secret_envs: vec![],
-                    session: Arc::default(),
-                    scratch: None,
-                },
-                follow_ups: self.follow_ups.clone(),
-                events,
-            })
-            .await;
-        let mut all = Vec::new();
-        while let Ok(event) = received.try_recv() {
-            all.push(event);
-        }
-        Run {
-            outcome,
-            events: all,
-            script,
-        }
-    }
-}
-
-fn script(steps: Vec<Step>) -> Script {
-    Script {
-        steps: Mutex::new(steps.into()),
-        ..Default::default()
-    }
-}
+use common::*;
+use nirmaan_core::{Block, Event, Mode, Outcome};
+use nirmaan_providers::ProviderError;
+use serde_json::json;
 
 #[tokio::test]
 async fn writes_files_and_reports_them_as_unverified() {
@@ -330,12 +154,7 @@ async fn transient_errors_retry_and_auth_errors_do_not() {
 #[tokio::test]
 async fn cancelling_stops_the_command_and_keeps_history_valid() {
     let setup = Setup::new();
-    let sleep = if cfg!(windows) {
-        "Start-Sleep 30"
-    } else {
-        "sleep 30"
-    };
-    let mut both = call("1", "run_command", json!({"command": sleep}));
+    let mut both = call("1", "run_command", json!({"command": SLEEPS}));
     both.extend(call(
         "2",
         "write_file",
@@ -420,27 +239,6 @@ async fn a_new_session_gets_the_project_notes() {
     assert!(run.script.seen.lock().unwrap()[0]
         .0
         .contains("Uses plain CSS"));
-}
-
-/// Calls and results must pair up in every request.
-fn assert_paired(script: &Script) {
-    for (_, messages) in script.seen.lock().unwrap().iter() {
-        let mut open = HashSet::new();
-        for block in messages.iter().flat_map(|m| &m.blocks) {
-            match block {
-                Block::ToolUse { id, .. } => {
-                    open.insert(id.clone());
-                }
-                Block::ToolResult { id, .. } => assert!(open.remove(id), "orphan result {id}"),
-                _ => {}
-            }
-        }
-        assert!(open.is_empty(), "unanswered calls");
-    }
-}
-
-fn sent(messages: &[Message]) -> String {
-    serde_json::to_string(messages).unwrap()
 }
 
 /// A setup small enough that reading `big` a few times overflows it.
@@ -563,16 +361,6 @@ async fn usage_is_reported_after_each_reply() {
     assert!(run.events.iter().any(
         |e| matches!(e, Event::Usage { context_tokens, window: 120_000, .. } if *context_tokens > 100)
     ));
-}
-
-fn outputs(events: &[Event]) -> Vec<&str> {
-    events
-        .iter()
-        .filter_map(|e| match e {
-            Event::ToolFinished { output, .. } => Some(output.as_str()),
-            _ => None,
-        })
-        .collect()
 }
 
 #[tokio::test]

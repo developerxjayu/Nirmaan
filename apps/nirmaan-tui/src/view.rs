@@ -85,7 +85,7 @@ fn table(
             lines.push(if active {
                 Line::styled(
                     format!("{left}{right}{fill}"),
-                    Style::new().bg(Color::Blue).fg(Color::Black),
+                    Style::new().bg(Color::Cyan).fg(Color::Black),
                 )
             } else {
                 Line::from(vec![Span::raw(left), Span::styled(right, dim())])
@@ -189,7 +189,24 @@ fn card_rows(app: &App, index: usize, card: &Card, total: usize, rows: &mut Vec<
             State::Failed => ("✗", Color::Red),
             State::Note => ("·", Color::DarkGray),
         };
-        let label = fit(&item.label, total.saturating_sub(4));
+        let label = match &item.agent {
+            // Running: what it is doing now. Finished: how much it did.
+            Some(agent) => {
+                let tail = match (item.state, agent.actions.last()) {
+                    (State::Active, Some(last)) => format!(" · {last}"),
+                    (State::Active, None) => String::new(),
+                    _ => format!(" · {}", agent.count()),
+                };
+                // Keep the progress visible when the task is long.
+                let room = total.saturating_sub(4);
+                let head = fit(
+                    &item.label,
+                    room.saturating_sub(tail.chars().count().min(room / 2)),
+                );
+                fit(&format!("{head}{tail}"), room)
+            }
+            None => fit(&item.label, total.saturating_sub(4)),
+        };
         let mut spans = vec![Span::styled(format!("  {mark} "), Style::new().fg(color))];
         if item.state == State::Active {
             spans.extend(shimmer(&label, app.tick, moving));
@@ -205,8 +222,8 @@ fn card_rows(app: &App, index: usize, card: &Card, total: usize, rows: &mut Vec<
             let lines = wrap(item.detail.trim_end(), total.saturating_sub(6));
             for text in lines.iter().take(DETAIL_LINES) {
                 let color = match text.chars().next() {
-                    Some('+') => Color::Green,
-                    Some('-') => Color::Red,
+                    Some('+') if item.diff => Color::Green,
+                    Some('-') if item.diff => Color::Red,
                     _ => Color::DarkGray,
                 };
                 rows.push((
@@ -451,7 +468,7 @@ fn sidebar(frame: &mut Frame, app: &App, area: Rect) {
             start = lines.len();
         }
         let style = if active {
-            Style::new().bg(Color::Blue).fg(Color::Black)
+            Style::new().bg(Color::Cyan).fg(Color::Black)
         } else {
             Style::new()
         };
@@ -460,10 +477,8 @@ fn sidebar(frame: &mut Frame, app: &App, area: Rect) {
         } else {
             "  "
         };
-        lines.push(Line::styled(
-            fit(&format!("{here}{}", s.title), total),
-            style,
-        ));
+        let title = Line::styled(fit(&format!("{here}{}", s.title), total), style);
+        lines.push(fill(title, total as u16));
         let project = s
             .workspace
             .as_deref()
@@ -485,6 +500,17 @@ fn sidebar(frame: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(lines).block(Block::new().style(Style::new().bg(PANEL))),
         area,
     );
+}
+
+/// A line's background covers only its text, so pad a shaded row to the edge.
+fn fill(mut line: Line<'_>, width: u16) -> Line<'_> {
+    if line.style.bg.is_some() {
+        let missing = (width as usize).saturating_sub(line.width());
+        if missing > 0 {
+            line.spans.push(Span::raw(" ".repeat(missing)));
+        }
+    }
+    line
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -622,11 +648,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             if let Some(target) = target {
                 app.rows.push((main.y + n as u16, target));
             }
-            line
+            fill(line, main.width)
         })
         .collect();
     frame.render_widget(Clear, area);
     frame.render_widget(Paragraph::new(shown), main);
+    let bottom: Vec<Line> = bottom.into_iter().map(|l| fill(l, lower.width)).collect();
     frame.render_widget(Paragraph::new(bottom), lower);
     frame.render_widget(Paragraph::new(status), foot);
     if let (Some((row, column)), None) = (cursor, &app.sidebar) {

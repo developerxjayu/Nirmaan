@@ -114,6 +114,17 @@ pub enum Event {
         before_tokens: usize,
         after_tokens: usize,
     },
+    /// A subagent began. `id` is the call that asked for it.
+    AgentStarted {
+        id: String,
+        role: String,
+        task: String,
+    },
+    /// One thing a subagent did.
+    AgentActivity {
+        id: String,
+        text: String,
+    },
     /// What one model reply cost, and how full the window now is.
     Usage {
         input_tokens: u64,

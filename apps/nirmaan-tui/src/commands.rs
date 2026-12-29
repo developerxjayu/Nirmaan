@@ -1,5 +1,7 @@
 //! Slash commands, menus, prompts and the two dialogs the engine can open.
 
+use std::time::Instant;
+
 use nirmaan_core::config::{ModelConfig, ProviderConfig, ProviderKind, ThinkingStyle};
 use nirmaan_core::{Approval, Mode, Profile, Question};
 use nirmaan_permissions::Workspace;
@@ -21,6 +23,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/memory", "Inspect and delete project notes"),
     ("/context", "Show where the context window goes"),
     ("/compact", "Summarise older turns now; add what to keep"),
+    ("/subagents", "See what subagents did and their limits"),
     ("/agent-config", "Limits, timeouts and animation"),
     ("/queue", "Remove queued follow-up messages"),
     ("/export", "Save this session as Markdown"),
@@ -61,6 +64,7 @@ pub enum Act {
     Limit(usize),
     Verify,
     Motion,
+    Delegation,
 }
 
 pub struct Menu {
@@ -178,17 +182,20 @@ pub fn discovered(provider: &str, models: Vec<ModelInfo>) -> Menu {
     Menu::new(format!("Models from {provider} (type to filter)"), items)
 }
 
-const LIMITS: [&str; 6] = [
+const LIMITS: [&str; 8] = [
     "Max agent steps (build)",
     "Max agent steps (goal)",
     "Max retries",
     "Max runtime (seconds)",
     "Command timeout (seconds)",
     "Context budget (tokens)",
+    "Subagents at once",
+    "Subagent max steps",
 ];
 /// Rows after the numeric limits.
 const VERIFY_ROW: usize = LIMITS.len();
 const MOTION_ROW: usize = LIMITS.len() + 1;
+const DELEGATION_ROW: usize = LIMITS.len() + 2;
 
 fn limit(app: &mut App, index: usize, set: Option<u64>) -> u64 {
     let l = &mut app.config.limits;
@@ -207,7 +214,9 @@ fn limit(app: &mut App, index: usize, set: Option<u64>) -> u64 {
         2 => field!(l.max_retries),
         3 => field!(l.max_runtime_secs),
         4 => field!(l.command_timeout_secs),
-        _ => field!(l.context_tokens),
+        5 => field!(l.context_tokens),
+        6 => field!(l.max_subagents),
+        _ => field!(l.subagent_max_steps),
     }
 }
 
@@ -233,6 +242,11 @@ fn config_menu(app: &mut App) -> Menu {
         "Reduced motion".into(),
         on(app.config.reduced_motion).into(),
         Act::Motion,
+    ));
+    items.push((
+        "Use subagents".into(),
+        on(app.config.limits.delegation).into(),
+        Act::Delegation,
     ));
     Menu::new("Agent configuration", items)
 }
@@ -331,6 +345,7 @@ pub fn run(app: &mut App, line: &str) {
         ),
         "/sessions" => return app.open_sidebar(),
         "/context" => return app.show_context(),
+        "/subagents" => return app.show_subagents(),
         "/compact" => {
             let focus = line[name.len()..].trim().to_string();
             return app.compact(focus);
@@ -674,6 +689,11 @@ fn choose(app: &mut App, act: Act) {
             app.save_config();
             show_config(app, MOTION_ROW);
         }
+        Act::Delegation => {
+            app.config.limits.delegation = !app.config.limits.delegation;
+            app.save_config();
+            show_config(app, DELEGATION_ROW);
+        }
     }
 }
 
@@ -772,6 +792,7 @@ pub fn overlay_key(app: &mut App, key: KeyEvent) {
                                 | Act::ModelSource(_)
                                 | Act::Limit(_)
                                 | Act::Verify
+                                | Act::Delegation
                                 | Act::ConfirmUnrestricted
                         );
                         if parent {
@@ -826,7 +847,12 @@ pub fn overlay_key(app: &mut App, key: KeyEvent) {
                 KeyCode::Char('1' | 'y') => Some(Approval::Once),
                 KeyCode::Char('2' | 'a') => Some(Approval::Session),
                 KeyCode::Char('3' | 'n') | KeyCode::Esc => Some(Approval::Deny),
-                _ => None,
+                // Any other key means someone is typing, not answering, so
+                // the letters that follow must not count as a choice.
+                _ => {
+                    app.guard = Some(Instant::now());
+                    None
+                }
             };
             if let Some(answer) = decided {
                 if let Some(reply) = reply.take() {

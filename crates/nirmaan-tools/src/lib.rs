@@ -206,6 +206,11 @@ impl Registry {
             .collect()
     }
 
+    /// Whether the tool can change things.
+    pub fn mutates(&self, name: &str) -> bool {
+        self.tools.get(name).is_some_and(|t| t.mutates())
+    }
+
     pub fn is_parallel(&self, name: &str) -> bool {
         self.tools.get(name).is_some_and(|t| t.parallel())
     }

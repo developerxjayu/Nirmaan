@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use clap::{Parser, Subcommand};
-use nirmaan_agent::{tools, Engine, FollowUps, Task};
+use nirmaan_agent::{role_models, tools, Engine, FollowUps, Task};
 use nirmaan_core::config::{config_path, database_path, Config};
 use nirmaan_core::{Approval, Event, Interactor, Mode, Outcome, Profile, Question};
 use nirmaan_permissions::Workspace;
@@ -203,12 +203,17 @@ async fn headless(
             interrupt.cancel();
         }
     });
+    let (roles, problems) = role_models(&config);
+    for problem in problems {
+        eprintln!("! {}", printable(&problem));
+    }
     let engine = Engine {
         provider: Arc::from(provider),
         tools: Arc::new(tools(store.clone())),
         store,
         limits: config.active_limits(),
         retry_base: Duration::from_secs(1),
+        roles,
     };
     let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
     let task = Task {
@@ -229,6 +234,8 @@ async fn headless(
         events,
     };
     let running = tokio::spawn(async move { engine.run(task).await });
+    // Subagents can work side by side, so their lines are told apart by number.
+    let mut agents: Vec<(String, String)> = Vec::new();
     while let Some(event) = received.recv().await {
         if json {
             println!("{}", serde_json::to_string(&event)?);
@@ -237,6 +244,14 @@ async fn headless(
         match event {
             Event::Message { text } => println!("{}", printable(&text)),
             Event::ToolStarted { title, .. } => eprintln!("• {}", printable(&title)),
+            Event::AgentStarted { id, role, .. } => agents.push((id, role)),
+            Event::AgentActivity { id, text } => {
+                let who = agents
+                    .iter()
+                    .rposition(|(known, _)| *known == id)
+                    .map_or_else(String::new, |i| format!("{} {}: ", agents[i].1, i + 1));
+                eprintln!("    {who}{}", printable(&text));
+            }
             Event::ToolFinished {
                 ok: false, output, ..
             } => eprintln!(

@@ -1,6 +1,7 @@
 //! Persistent configuration. API keys are never stored: providers name an
 //! environment variable instead.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -145,6 +146,11 @@ pub struct Limits {
     pub max_output_tokens: u32,
     /// Ask the agent to check code changes it has not run anything against.
     pub verify_changes: bool,
+    /// Let the agent hand work to subagents.
+    pub delegation: bool,
+    /// Subagents working at once.
+    pub max_subagents: u32,
+    pub subagent_max_steps: u32,
 }
 
 impl Default for Limits {
@@ -158,6 +164,9 @@ impl Default for Limits {
             context_tokens: 120_000,
             max_output_tokens: 16_000,
             verify_changes: true,
+            delegation: true,
+            max_subagents: 4,
+            subagent_max_steps: 30,
         }
     }
 }
@@ -172,6 +181,10 @@ pub struct Config {
     pub reduced_motion: bool,
     pub limits: Limits,
     pub providers: Vec<ProviderConfig>,
+    /// Subagent role (`explore`, `review`, `worker`) to `provider/model-id`, for
+    /// roles that should not use the main model.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub agents: BTreeMap<String, String>,
     pub models: Vec<ModelConfig>,
 }
 
@@ -184,6 +197,7 @@ impl Default for Config {
             permissions: Profile::Balanced,
             reduced_motion: false,
             limits: Limits::default(),
+            agents: BTreeMap::new(),
             providers: [Anthropic, Openai, Openrouter, Gemini, Ollama]
                 .into_iter()
                 .map(ProviderConfig::preset)
@@ -220,11 +234,16 @@ impl Config {
 
     /// The selected model and its provider.
     pub fn active(&self) -> Result<(&ProviderConfig, &ModelConfig)> {
+        self.model_named(&self.model)
+    }
+
+    /// The model written `provider/model-id`, with its provider.
+    pub fn model_named(&self, key: &str) -> Result<(&ProviderConfig, &ModelConfig)> {
         let model = self
             .models
             .iter()
-            .find(|m| m.key() == self.model)
-            .with_context(|| format!("model `{}` is not configured", self.model))?;
+            .find(|m| m.key() == key)
+            .with_context(|| format!("model `{key}` is not configured"))?;
         let provider = self
             .providers
             .iter()
@@ -235,8 +254,13 @@ impl Config {
 
     /// Limits with the context budget narrowed to the active model's window.
     pub fn active_limits(&self) -> Limits {
+        self.limits_for(self.active().ok().and_then(|(_, m)| m.context_window))
+    }
+
+    /// Limits with the context budget narrowed to `window`, if that is smaller.
+    pub fn limits_for(&self, window: Option<usize>) -> Limits {
         let mut limits = self.limits.clone();
-        if let Some(window) = self.active().ok().and_then(|(_, m)| m.context_window) {
+        if let Some(window) = window {
             if limits.context_tokens == 0 || window < limits.context_tokens {
                 limits.context_tokens = window;
             }

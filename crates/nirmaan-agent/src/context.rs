@@ -14,6 +14,7 @@ use nirmaan_tools::{truncate, Registry, ToolContext};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::delegate;
 use crate::{prompt, Engine, Run, Stop};
 
 /// Marks text the harness wrote, so it is never mistaken for the user's words.
@@ -710,8 +711,12 @@ pub fn report(
     limits: &Limits,
     session: Option<&str>,
 ) -> Result<String> {
-    let system = prompt::system(ctx, store);
-    let specs = tools.specs(ctx.mode, ctx.workspace.is_some());
+    let delegates = limits.delegation && ctx.workspace.is_some();
+    let system = prompt::system(ctx, store, None, delegates);
+    let mut specs = tools.specs(ctx.mode, ctx.workspace.is_some());
+    if delegates {
+        specs.push(delegate::spec(ctx.mode));
+    }
     let context = match session {
         Some(session) => Context::load(store, session)?,
         None => Context::default(),

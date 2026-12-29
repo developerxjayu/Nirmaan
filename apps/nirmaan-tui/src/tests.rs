@@ -252,7 +252,7 @@ fn unrestricted_needs_a_second_yes_and_motion_can_be_reduced() {
     assert_eq!(app.config.permissions, nirmaan_core::Profile::Unrestricted);
 
     command(&mut app, "/agent-config");
-    press(&mut app, KeyCode::Char('7'));
+    press(&mut app, KeyCode::Char('9'));
     press(&mut app, KeyCode::Enter);
     assert!(!app.config.limits.verify_changes);
     // The menu stays open on the row just changed.
@@ -280,4 +280,102 @@ fn context_use_is_shown_and_explained() {
     let lines = screen(&mut app, 90, 30);
     find(&lines, "Tool definitions");
     find(&lines, "Compacts automatically above 102000");
+}
+
+#[test]
+fn shaded_rows_reach_the_edge_of_the_screen() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    let shaded = |app: &mut App, needle: &str| {
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        terminal.draw(|f| view::draw(f, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let row = (0..20)
+            .find(|y| {
+                let text: String = (0..60).map(|x| buffer[(x, *y)].symbol()).collect();
+                text.contains(needle)
+            })
+            .unwrap_or_else(|| panic!("`{needle}` not shown"));
+        (buffer[(59, row)].bg, buffer[(1, row)].bg)
+    };
+    // The input box.
+    let (edge, start) = shaded(&mut app, "Ask anything");
+    assert_eq!(edge, start);
+    assert_ne!(edge, ratatui::style::Color::Reset);
+    // A dialog.
+    let (reply, _answer) = oneshot::channel();
+    app.on_request(Request::Approve("Run: make".into(), reply));
+    let (edge, start) = shaded(&mut app, "Run: make");
+    assert_eq!(edge, start);
+    assert_ne!(edge, ratatui::style::Color::Reset);
+}
+
+#[test]
+fn subagents_show_what_they_are_doing_and_did() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    app.apply(Event::TaskStarted {
+        prompt: "look around".into(),
+    });
+    app.apply(Event::ToolStarted {
+        id: "d".into(),
+        title: "explore agent: Find the parser".into(),
+        detail: "{}".into(),
+    });
+    app.apply(Event::AgentStarted {
+        id: "d".into(),
+        role: "explore".into(),
+        task: "Find the parser".into(),
+    });
+    app.apply(Event::AgentActivity {
+        id: "d".into(),
+        text: "Search for fn parse".into(),
+    });
+    app.on_terminal(Term::Key(KeyEvent::new(
+        KeyCode::Char('o'),
+        KeyModifiers::CONTROL,
+    )));
+    // While it works, the line says what it is doing.
+    let lines = screen(&mut app, 80, 24);
+    find(
+        &lines,
+        "explore agent: Find the parser · Search for fn parse",
+    );
+    // On a narrow screen the progress is still there.
+    let narrow = screen(&mut app, 40, 24);
+    assert!(find(&narrow, "explore agent").contains("· Search"));
+
+    app.apply(Event::ToolFinished {
+        id: "d".into(),
+        ok: true,
+        output: "It is in parse.rs".into(),
+        elapsed_ms: 1200,
+    });
+    find(&screen(&mut app, 80, 24), "Find the parser · 1 action");
+
+    for c in "/subagents".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Enter);
+    let lines = screen(&mut app, 80, 30);
+    find(&lines, "Subagents are on: 4 at once, 30 steps each.");
+    find(&lines, "explore done · 1 action");
+}
+
+#[test]
+fn typing_a_sentence_into_a_permission_prompt_grants_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    let (reply, mut answer) = oneshot::channel();
+    app.on_request(Request::Approve("Run: make".into(), reply));
+    // The prompt has been up for a while, then the user types without looking.
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    for c in "/subagents are nice, yes".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    assert!(answer.try_recv().is_err(), "typing must not answer");
+    // After a pause, a deliberate key does.
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(answer.try_recv().unwrap(), nirmaan_core::Approval::Once);
 }

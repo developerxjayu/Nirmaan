@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use nirmaan_agent::{context_report, tools, Engine, FollowUps, Task};
+use nirmaan_agent::{context_report, role_models, tools, Engine, FollowUps, Task};
 use nirmaan_core::config::Config;
 use nirmaan_core::{Approval, Event, Interactor, Outcome, Question, StepStatus};
 use nirmaan_permissions::Workspace;
@@ -70,6 +70,26 @@ pub struct Item {
     pub state: State,
     pub detail: String,
     pub open: bool,
+    /// The detail is a diff, so its lines are coloured as one.
+    pub diff: bool,
+    /// Set when the item is a subagent.
+    pub agent: Option<AgentView>,
+}
+
+/// What the subagent behind an item was asked and has done.
+pub struct AgentView {
+    pub role: String,
+    pub task: String,
+    pub actions: Vec<String>,
+}
+
+impl AgentView {
+    pub fn count(&self) -> String {
+        match self.actions.len() {
+            1 => "1 action".into(),
+            n => format!("{n} actions"),
+        }
+    }
 }
 
 pub struct Card {
@@ -308,12 +328,17 @@ impl App {
             return;
         };
         let cancel = CancellationToken::new();
+        let (roles, problems) = role_models(&self.config);
+        for problem in problems {
+            self.notice(problem);
+        }
         let engine = Engine {
             provider: Arc::from(provider),
             tools: Arc::new(tools(self.store.clone())),
             store: self.store.clone(),
             limits: self.config.active_limits(),
             retry_base: Duration::from_secs(1),
+            roles,
         };
         let task = Task {
             session,
@@ -350,6 +375,56 @@ impl App {
             session: self.state.clone(),
             scratch: None,
         }
+    }
+
+    pub(crate) fn show_subagents(&mut self) {
+        let mut lines = Vec::new();
+        for entry in &self.entries {
+            let Entry::Card(card) = entry else { continue };
+            for item in &card.items {
+                let Some(agent) = &item.agent else { continue };
+                let status = match item.state {
+                    State::Active => "working",
+                    State::Failed => "did not finish",
+                    State::Done | State::Note => "done",
+                };
+                let task = agent.task.lines().next().unwrap_or_default();
+                let now = match (item.state, agent.actions.last()) {
+                    (State::Active, Some(last)) => format!(" · now: {last}"),
+                    _ => String::new(),
+                };
+                lines.push(format!(
+                    "{:<8}{status} · {}{now}\n        {task}",
+                    agent.role,
+                    agent.count()
+                ));
+            }
+        }
+        let limits = &self.config.limits;
+        let mut text = if !limits.delegation {
+            "Subagents are off. Turn them on in /agent-config.".to_string()
+        } else {
+            let unlimited = |n: u32| match n {
+                0 => "unlimited".to_string(),
+                n => n.to_string(),
+            };
+            format!(
+                "Subagents are on: {} at once, {} steps each.",
+                unlimited(limits.max_subagents),
+                unlimited(limits.subagent_max_steps)
+            )
+        };
+        for (role, model) in &self.config.agents {
+            text.push_str(&format!("\n{role} uses {model}."));
+        }
+        if lines.is_empty() {
+            text.push_str("\nNone has run in this session.");
+        } else {
+            text.push('\n');
+            text.push_str(&lines.join("\n"));
+            text.push_str("\nOpen the activity card (Ctrl+O) to read each report.");
+        }
+        self.notice(text);
     }
 
     pub(crate) fn show_context(&mut self) {
@@ -446,8 +521,20 @@ impl App {
                 state,
                 detail,
                 open: false,
+                diff: false,
+                agent: None,
             });
         }
+    }
+
+    /// The most recent item made by the call `id`.
+    fn item_for(&mut self, id: &str) -> Option<&mut Item> {
+        self.card().and_then(|c| {
+            c.items
+                .iter_mut()
+                .rev()
+                .find(|i| i.id.as_deref() == Some(id))
+        })
     }
 
     /// Text followed by more work was a progress note, not the answer.
@@ -511,19 +598,36 @@ impl App {
                 output,
                 elapsed_ms,
             } => {
-                let item = self.card().and_then(|c| {
-                    c.items
-                        .iter_mut()
-                        .rev()
-                        .find(|i| i.id.as_deref() == Some(id.as_str()))
-                });
-                if let Some(item) = item {
+                if let Some(item) = self.item_for(&id) {
                     item.state = if ok { State::Done } else { State::Failed };
-                    item.detail = format!(
-                        "{}\n--- result ({:.1}s) ---\n{output}",
-                        item.detail,
-                        elapsed_ms as f64 / 1000.0
-                    );
+                    let seconds = elapsed_ms as f64 / 1000.0;
+                    item.detail = match &item.agent {
+                        // The report matters most, so it comes before the log.
+                        Some(agent) => format!(
+                            "Task: {}\nReport ({seconds:.1}s):\n{output}\nActions:\n{}",
+                            agent.task,
+                            agent.actions.join("\n")
+                        ),
+                        None => format!("{}\nResult ({seconds:.1}s):\n{output}", item.detail),
+                    };
+                }
+            }
+            Event::AgentStarted { id, role, task } => {
+                if let Some(item) = self.item_for(&id) {
+                    item.detail = format!("Task: {task}\nActions:");
+                    item.agent = Some(AgentView {
+                        role,
+                        task,
+                        actions: Vec::new(),
+                    });
+                }
+            }
+            Event::AgentActivity { id, text } => {
+                if let Some(item) = self.item_for(&id) {
+                    if let Some(agent) = &mut item.agent {
+                        item.detail.push_str(&format!("\n{text}"));
+                        agent.actions.push(text);
+                    }
                 }
             }
             Event::FileChanged { path, kind, diff } => {
@@ -532,6 +636,9 @@ impl App {
                     first.make_ascii_uppercase();
                 }
                 self.item(format!("{kind} {path}"), State::Done, diff, None);
+                if let Some(item) = self.card().and_then(|c| c.items.last_mut()) {
+                    item.diff = true;
+                }
             }
             Event::PlanUpdated { steps } => {
                 let done = steps

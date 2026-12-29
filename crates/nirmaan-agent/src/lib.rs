@@ -2,6 +2,7 @@
 //! report only what actually happened.
 
 mod context;
+mod delegate;
 mod memory;
 mod prompt;
 
@@ -10,16 +11,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use context::{Budget, Context, Trigger, HARNESS};
+use delegate::Agent;
 use futures_util::future::join_all;
 use nirmaan_core::config::Limits;
-use nirmaan_core::{Block, Event, Message, Mode, Outcome, PlanStep, Role, StepStatus};
+use nirmaan_core::{Block, Event, Message, Mode, Outcome, PlanStep, Role, StepStatus, ToolSpec};
 use nirmaan_providers::{OnText, Provider, ProviderError, Request, Response, StopReason};
 use nirmaan_store::Store;
 use nirmaan_tools::{Change, Registry, ToolContext, ToolError};
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::Semaphore;
 
 pub use context::report as context_report;
+pub use delegate::{role_models, RoleModel, ROLES};
 pub use memory::Remember;
 
 /// Messages typed while the agent is working.
@@ -39,6 +43,8 @@ pub struct Engine {
     pub limits: Limits,
     /// First backoff delay; doubles on each retry up to a minute.
     pub retry_base: Duration,
+    /// Models for particular subagent roles; other roles use the main one.
+    pub roles: HashMap<String, RoleModel>,
 }
 
 /// The built-in tools plus project memory.
@@ -58,8 +64,12 @@ pub struct Task {
 
 /// One agent's run.
 pub(crate) struct Run {
-    /// Where messages and events are saved, if anywhere.
+    /// Where the conversation is saved. A subagent's is not.
     session: Option<String>,
+    /// Where the timeline is saved.
+    log: Option<String>,
+    /// Set when this run is a subagent's.
+    agent: Option<Agent>,
     ctx: ToolContext,
     follow_ups: FollowUps,
     events: UnboundedSender<Event>,
@@ -177,6 +187,11 @@ struct Progress {
     repeats: HashMap<String, u32>,
     /// Identical changes, as when editing back and forth.
     changes: HashMap<String, u32>,
+    steps: u32,
+    /// Tokens the provider counted, in and out.
+    spent: u64,
+    /// Replies that ended a turn, which is what a subagent hands back.
+    reports: Vec<String>,
 }
 
 struct Finished {
@@ -184,14 +199,20 @@ struct Finished {
     failed: bool,
     change: Option<Change>,
     plan: Option<Vec<PlanStep>>,
+    /// What a subagent's tools showed.
+    delegated: Option<Evidence>,
 }
+
+type Call = (String, String, Value);
 
 impl Engine {
     fn start(&self, task: Task) -> (Run, String) {
         let mut ctx = task.context;
         ctx.scratch = Some(self.store.outputs_dir(&task.session));
         let run = Run {
-            session: Some(task.session),
+            session: Some(task.session.clone()),
+            log: Some(task.session),
+            agent: None,
             ctx,
             follow_ups: task.follow_ups,
             events: task.events,
@@ -233,8 +254,8 @@ impl Engine {
 
     async fn compact_now(&self, run: &Run, focus: &str) -> Result<Option<(usize, usize)>, Stop> {
         let mut context = self.load(run)?;
-        let system = prompt::system(&run.ctx, &self.store);
-        let tools = self.tools.specs(run.ctx.mode, run.ctx.workspace.is_some());
+        let system = self.system(run);
+        let tools = self.specs(run);
         let overhead = context::overhead(&system, &tools);
         self.compact(run, &mut context, overhead, Trigger::Manual(focus))
             .await
@@ -248,8 +269,38 @@ impl Engine {
         }
     }
 
+    /// Whether the main agent may use subagents here.
+    fn delegates(&self, ctx: &ToolContext) -> bool {
+        self.limits.delegation && ctx.workspace.is_some()
+    }
+
+    /// The tools this run may use.
+    fn specs(&self, run: &Run) -> Vec<ToolSpec> {
+        let ctx = &run.ctx;
+        let mut specs = self.tools.specs(ctx.mode, ctx.workspace.is_some());
+        if run.agent.is_some() {
+            specs.retain(|s| !delegate::MAIN_ONLY.contains(&s.name.as_str()));
+        } else if self.delegates(ctx) {
+            specs.push(delegate::spec(ctx.mode));
+        }
+        specs
+    }
+
+    fn system(&self, run: &Run) -> String {
+        let kind = run.agent.as_ref().map(|a| a.kind);
+        prompt::system(&run.ctx, &self.store, kind, self.delegates(&run.ctx))
+    }
+
     fn emit(&self, run: &Run, event: Event) {
-        if let (Some(session), false) = (&run.session, matches!(event, Event::TextDelta { .. })) {
+        let event = match &run.agent {
+            None => event,
+            // A subagent's doings reach the user as activity under its call.
+            Some(agent) => match agent.relay(event) {
+                Some(event) => event,
+                None => return,
+            },
+        };
+        if let (Some(session), false) = (&run.log, matches!(event, Event::TextDelta { .. })) {
             // Losing a timeline entry must not stop the work.
             let _ = self.store.append_event(session, &event);
         }
@@ -298,8 +349,8 @@ impl Engine {
         );
         self.record(run, &mut context, Message::user(prompt))?;
 
-        let system = prompt::system(ctx, &self.store);
-        let tools = self.tools.specs(ctx.mode, ctx.workspace.is_some());
+        let system = self.system(run);
+        let tools = self.specs(run);
         let overhead = context::overhead(&system, &tools);
         let max_steps = if goal {
             self.limits.goal_max_steps
@@ -307,7 +358,7 @@ impl Engine {
             self.limits.max_steps
         };
         let started = Instant::now();
-        let (mut steps, mut continuations, mut reviews, mut empty) = (0, 0, 0, 0);
+        let (mut continuations, mut reviews, mut empty) = (0, 0, 0);
         let (mut asked_about_plan, mut asked_to_check) = (false, false);
 
         loop {
@@ -315,7 +366,7 @@ impl Engine {
                 return Err(Stop::Cancelled);
             }
             let runtime = self.limits.max_runtime_secs;
-            let limit = if max_steps > 0 && steps >= max_steps {
+            let limit = if max_steps > 0 && progress.steps >= max_steps {
                 Some(format!("Stopped at the {max_steps}-step limit."))
             } else if runtime > 0 && started.elapsed().as_secs() >= runtime {
                 Some(format!("Stopped at the {runtime}s runtime limit."))
@@ -323,8 +374,10 @@ impl Engine {
                 None
             };
             if let Some(why) = limit {
-                self.closing_report(run, &mut context, &system, &tools, overhead, &why)
+                let report = self
+                    .closing_report(run, &mut context, &system, &tools, overhead, &why)
                     .await?;
+                progress.reports.extend(report);
                 return Ok((Outcome::LimitReached, why));
             }
             self.compact(run, &mut context, overhead, Trigger::Auto)
@@ -332,7 +385,8 @@ impl Engine {
             let response = self
                 .turn(run, &mut context, &system, &tools, overhead)
                 .await?;
-            steps += 1;
+            progress.steps += 1;
+            progress.spent += response.input_tokens + response.output_tokens;
             let text = response.message.text();
             let calls = response.message.tool_uses();
             let silent = calls.is_empty()
@@ -367,6 +421,9 @@ impl Engine {
             }
             empty = 0;
             if !text.is_empty() {
+                if calls.is_empty() {
+                    progress.reports.push(text.clone());
+                }
                 self.emit(run, Event::Message { text });
             }
 
@@ -461,17 +518,25 @@ impl Engine {
     async fn run_calls(
         &self,
         run: &Run,
-        calls: Vec<(String, String, Value)>,
+        calls: Vec<Call>,
         progress: &mut Progress,
     ) -> (Vec<Block>, bool) {
         let mut results = Vec::new();
         let mut stalled = false;
+        let slots = Semaphore::new(match self.limits.max_subagents {
+            0 => Semaphore::MAX_PERMITS,
+            most => most as usize,
+        });
         let mut calls = calls.into_iter().peekable();
         while let Some(first) = calls.next() {
-            let parallel = self.tools.is_parallel(&first.1);
+            let parallel = self.is_parallel(&first);
+            let delegating = first.1 == delegate::NAME;
+            // Subagents have their own limit on how many work at once.
+            let most = if delegating { usize::MAX } else { MAX_PARALLEL };
             let mut group = vec![first];
-            while parallel && group.len() < MAX_PARALLEL {
-                match calls.next_if(|c| self.tools.is_parallel(&c.1)) {
+            while parallel && group.len() < most {
+                let next = |c: &Call| (c.1 == delegate::NAME) == delegating && self.is_parallel(c);
+                match calls.next_if(next) {
                     Some(call) => group.push(call),
                     None => break,
                 }
@@ -489,16 +554,25 @@ impl Engine {
                     run,
                     Event::ToolStarted {
                         id: id.clone(),
-                        title: self.tools.title(name, input),
+                        title: if name == delegate::NAME {
+                            delegate::title(input)
+                        } else {
+                            self.tools.title(name, input)
+                        },
                         detail: serde_json::to_string_pretty(input).unwrap_or_default(),
                     },
                 );
             }
-            let done = join_all(
-                group
-                    .iter()
-                    .map(|(id, name, input)| self.run_call(run, id, name, input)),
-            )
+            let done = join_all(group.iter().map(|(id, name, input)| {
+                let slots = &slots;
+                async move {
+                    let _slot = match delegating {
+                        true => slots.acquire().await.ok(),
+                        false => None,
+                    };
+                    self.run_call(run, id, name, input).await
+                }
+            }))
             .await;
             for ((id, name, input), finished) in group.into_iter().zip(done) {
                 let (block, stuck) = self.note(run, progress, id, &name, &input, finished);
@@ -509,15 +583,39 @@ impl Engine {
         (results, stalled)
     }
 
+    fn is_parallel(&self, call: &Call) -> bool {
+        if call.1 == delegate::NAME {
+            delegate::is_read_only(&call.2)
+        } else {
+            self.tools.is_parallel(&call.1)
+        }
+    }
+
     async fn run_call(&self, run: &Run, id: &str, name: &str, input: &Value) -> Finished {
         let clock = Instant::now();
-        let finished = match self.tools.execute(name, input.clone(), &run.ctx).await {
-            Ok(out) => Finished {
+        let refusal = run
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.refusal(name, self.tools.mutates(name)));
+        let outcome = if let Some(why) = refusal {
+            Err(ToolError::Denied(why))
+        } else if name == delegate::NAME {
+            Ok(Err(self.delegate(run, id, input).await))
+        } else {
+            self.tools
+                .execute(name, input.clone(), &run.ctx)
+                .await
+                .map(Ok)
+        };
+        let finished = match outcome {
+            Ok(Ok(out)) => Finished {
                 content: out.content,
                 failed: out.failed,
                 change: out.change,
                 plan: out.plan,
+                delegated: None,
             },
+            Ok(Err(finished)) => finished,
             Err(error) => Finished {
                 content: match error {
                     ToolError::Cancelled => "Interrupted by the user before finishing.".into(),
@@ -526,6 +624,7 @@ impl Engine {
                 failed: true,
                 change: None,
                 plan: None,
+                delegated: None,
             },
         };
         self.emit(
@@ -555,9 +654,20 @@ impl Engine {
             failed,
             change,
             plan,
+            delegated,
         } = finished;
         let signature = format!("{name}\u{0}{input}\u{0}{content}");
         let mut stalled = false;
+        if let Some(theirs) = delegated {
+            if theirs.changed.is_empty() {
+                progress.evidence.checks.extend(theirs.checks);
+            } else {
+                // Their checks ran after their last change, so ours are stale.
+                progress.evidence.changed.extend(theirs.changed);
+                progress.evidence.checks = theirs.checks;
+                progress.repeats.clear();
+            }
+        }
         if let Some(steps) = plan {
             progress.plan = steps.clone();
             self.emit(run, Event::PlanUpdated { steps });
@@ -622,7 +732,7 @@ impl Engine {
         tools: &[nirmaan_core::ToolSpec],
         overhead: usize,
         why: &str,
-    ) -> Result<(), Stop> {
+    ) -> Result<Option<String>, Stop> {
         self.status(run, &format!("{why} Asking for a closing report."));
         let ask = format!(
             "{HARNESS} {why} No more tools will run. Report what is done, what you verified, what \
@@ -633,7 +743,7 @@ impl Engine {
             Ok(response) => response,
             Err(Stop::Cancelled) => return Err(Stop::Cancelled),
             // The limit is the outcome either way.
-            Err(Stop::Failed(_)) => return Ok(()),
+            Err(Stop::Failed(_)) => return Ok(None),
         };
         let text = response.message.text();
         let refused: Vec<Block> = response
@@ -656,10 +766,11 @@ impl Engine {
             };
             self.record(run, context, message)?;
         }
-        if !text.is_empty() {
-            self.emit(run, Event::Message { text });
+        if text.is_empty() {
+            return Ok(None);
         }
-        Ok(())
+        self.emit(run, Event::Message { text: text.clone() });
+        Ok(Some(text))
     }
 
     fn status(&self, run: &Run, text: &str) {
@@ -676,9 +787,11 @@ impl Engine {
         overhead: usize,
     ) -> Result<Response, Stop> {
         let budget = Budget::new(self.limits.context_tokens);
-        let events = run.events.clone();
+        let events = run.agent.is_none().then(|| run.events.clone());
         let on_text = move |text: &str| {
-            let _ = events.send(Event::TextDelta { text: text.into() });
+            if let Some(events) = &events {
+                let _ = events.send(Event::TextDelta { text: text.into() });
+            }
         };
         let mut shares = [0.7, 0.5, 0.35].into_iter();
         loop {
