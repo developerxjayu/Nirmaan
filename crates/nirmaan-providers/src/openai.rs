@@ -8,9 +8,9 @@ use nirmaan_core::config::{ModelConfig, ProviderKind, ThinkingStyle};
 use nirmaan_core::{Block, Message, Role};
 use serde_json::{json, Value};
 
-use crate::anthropic::model_ids;
+use crate::anthropic::models;
 use crate::http::{arguments, Http};
-use crate::{OnText, Provider, ProviderError, Request, Response, StopReason};
+use crate::{ModelInfo, OnText, Provider, ProviderError, Request, Response, StopReason};
 
 pub(crate) struct OpenAi {
     http: Http,
@@ -265,8 +265,8 @@ impl Provider for OpenAi {
         turn.finish(self.model.key())
     }
 
-    async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
         let response = self.http.send(self.http.get("/models")).await?;
-        model_ids(response).await
+        models(response).await
     }
 }

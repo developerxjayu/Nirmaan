@@ -7,9 +7,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use similar::TextDiff;
 
-use crate::{parse, Change, Tool, ToolContext, ToolError, ToolOutput};
+use crate::{parse, Change, Tool, ToolContext, ToolError, ToolOutput, MAX_OUTPUT_CHARS};
 
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// One page of `read_file`.
+const PAGE_LINES: usize = 2_000;
+const PAGE_CHARS: usize = MAX_OUTPUT_CHARS - 500;
 
 fn spec(name: &str, description: &str, properties: Value, required: &[&str]) -> ToolSpec {
     ToolSpec {
@@ -83,7 +86,7 @@ impl Tool for ReadFile {
     fn spec(&self) -> ToolSpec {
         spec(
             "read_file",
-            "Read a UTF-8 text file. Use offset and limit (in lines) for large files.",
+            "Read a UTF-8 text file. Long files come one page at a time; use offset and limit (in lines).",
             json!({"path": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}}),
             &["path"],
         )
@@ -92,7 +95,7 @@ impl Tool for ReadFile {
         format!("Read {}", path_of(input))
     }
     fn actions(&self, input: &Value, ctx: &ToolContext) -> Result<Vec<Action>, ToolError> {
-        let r = ctx.resolve(path_of(input))?;
+        let r = ctx.resolve_read(path_of(input))?;
         Ok(vec![Action::Read {
             path: r.path,
             inside: r.inside,
@@ -106,16 +109,45 @@ impl Tool for ReadFile {
             limit: Option<usize>,
         }
         let i: Input = parse(&input)?;
-        let text = read_text(&ctx.resolve(&i.path)?.path)?;
-        if i.offset.is_none() && i.limit.is_none() {
-            return Ok(ToolOutput::text(text));
+        let path = ctx.resolve_read(&i.path)?.path;
+        let text = read_text(&path)?;
+        let total = text.split_inclusive('\n').count();
+        let first = i.offset.unwrap_or(1).max(1);
+        let (mut page, mut shown, mut chars, mut cut) = (String::new(), 0, 0, false);
+        let lines = text.split_inclusive('\n').skip(first - 1);
+        for line in lines.take(i.limit.unwrap_or(PAGE_LINES).min(PAGE_LINES)) {
+            let length = line.chars().count();
+            if chars + length > PAGE_CHARS {
+                // A single enormous line is cut rather than returned as nothing.
+                if shown == 0 {
+                    page = line.chars().take(PAGE_CHARS).collect();
+                    (shown, cut) = (1, true);
+                }
+                break;
+            }
+            page.push_str(line);
+            chars += length;
+            shown += 1;
         }
-        let lines: Vec<&str> = text
-            .split_inclusive('\n')
-            .skip(i.offset.unwrap_or(1).saturating_sub(1))
-            .take(i.limit.unwrap_or(usize::MAX))
-            .collect();
-        Ok(ToolOutput::text(lines.concat()))
+        let whole = first == 1 && shown == total && !cut;
+        ctx.session.files.saw(&path, &text, whole);
+        if whole {
+            return Ok(ToolOutput::text(page));
+        }
+        let last = first + shown - 1;
+        let note = match shown {
+            0 => format!("[The file has {total} lines; nothing to show from line {first}.]"),
+            _ if cut => format!("[Line {first} of {total}, cut short: it is very long.]\n"),
+            _ if last < total => {
+                let next = last + 1;
+                format!("[Lines {first}-{last} of {total}. Use offset={next} to read on.]\n")
+            }
+            _ => format!("[Lines {first}-{last} of {total}.]\n"),
+        };
+        Ok(ToolOutput::text(note + &page))
+    }
+    fn spills(&self) -> bool {
+        false
     }
 }
 
@@ -138,7 +170,7 @@ impl Tool for ListDir {
         ReadFile.actions(&json!({"path": path_of(input)}), ctx)
     }
     async fn run(&self, input: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let dir = ctx.resolve(path_of(&input))?.path;
+        let dir = ctx.resolve_read(path_of(&input))?.path;
         let entries = std::fs::read_dir(&dir)
             .map_err(|e| ToolError::Failed(format!("{}: {e}", dir.display())))?;
         let mut names: Vec<String> = entries
@@ -190,7 +222,7 @@ impl Tool for SearchFiles {
             .and_then(Value::as_str)
             .ok_or_else(|| ToolError::Invalid("missing pattern".into()))?;
         let regex = regex::Regex::new(pattern).map_err(|e| ToolError::Invalid(e.to_string()))?;
-        let base = ctx.resolve(path_of(&input))?.path;
+        let base = ctx.resolve_read(path_of(&input))?.path;
         let root = ctx.workspace()?.root().to_path_buf();
         let cancel = ctx.cancel.clone();
         let found = tokio::task::spawn_blocking(move || {
@@ -242,6 +274,42 @@ fn write_actions(input: &Value, ctx: &ToolContext) -> Result<Vec<Action>, ToolEr
     }])
 }
 
+fn guard(
+    ctx: &ToolContext,
+    target: &Path,
+    shown: &str,
+    current: &str,
+    replace: bool,
+) -> Result<(), ToolError> {
+    ctx.session
+        .files
+        .check(target, current, replace)
+        .map_err(|why| ToolError::Failed(format!("{shown}: {why}")))
+}
+
+/// Say where the nearest match is, so the retry can be exact.
+fn not_found(text: &str, old: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let wanted = old.lines().map(str::trim).find(|l| l.len() >= 4);
+    let near = wanted.and_then(|w| lines.iter().position(|l| l.trim() == w));
+    let Some(at) = near else {
+        return "`old` was not found; read the file again and copy the text exactly".into();
+    };
+    let from = at.saturating_sub(1);
+    let to = (at + old.lines().count() + 1)
+        .min(lines.len())
+        .min(from + 12);
+    let shown: String = lines[from..to]
+        .iter()
+        .map(|l| format!("{}\n", l.chars().take(200).collect::<String>()))
+        .collect();
+    format!(
+        "`old` was not found exactly (check spaces and indentation). The closest text starts at \
+         line {}:\n{shown}",
+        from + 1
+    )
+}
+
 pub struct WriteFile;
 
 #[async_trait]
@@ -274,7 +342,11 @@ impl Tool for WriteFile {
         let existed = target.exists();
         // An unreadable (binary) original simply diffs as empty.
         let before = read_text(&target).unwrap_or_default();
+        if existed {
+            guard(ctx, &target, &i.path, &before, true)?;
+        }
         write_atomic(&target, &i.content)?;
+        ctx.session.files.saw(&target, &i.content, true);
         let kind = if existed { "modified" } else { "created" };
         Ok(ToolOutput {
             content: format!("{kind} {} ({} bytes)", i.path, i.content.len()),
@@ -317,6 +389,7 @@ impl Tool for EditFile {
         let i: Input = parse(&input)?;
         let target = ctx.resolve(&i.path)?.path;
         let before = read_text(&target)?;
+        guard(ctx, &target, &i.path, &before, false)?;
         let (mut old, mut new) = (i.old, i.new);
         if before.contains("\r\n") && !old.contains("\r\n") {
             old = old.replace('\n', "\r\n");
@@ -327,9 +400,7 @@ impl Tool for EditFile {
         }
         let matches = before.matches(&old).count();
         if matches == 0 {
-            return Err(ToolError::Failed(
-                "`old` was not found; read the file again".into(),
-            ));
+            return Err(ToolError::Failed(not_found(&before, &old)));
         }
         if matches > 1 && !i.replace_all {
             return Err(ToolError::Failed(format!(
@@ -338,6 +409,7 @@ impl Tool for EditFile {
         }
         let after = before.replace(&old, &new);
         write_atomic(&target, &after)?;
+        ctx.session.files.edited(&target, &after);
         Ok(ToolOutput {
             content: format!("edited {} ({matches} replacement(s))", i.path),
             change: Some(change(&i.path, "modified", &before, &after)),
@@ -375,7 +447,9 @@ impl Tool for DeleteFile {
         let shown = path_of(&input).to_string();
         let target = ctx.resolve(&shown)?.path;
         let before = read_text(&target).unwrap_or_default();
+        guard(ctx, &target, &shown, &before, false)?;
         std::fs::remove_file(&target).map_err(|e| ToolError::Failed(format!("{shown}: {e}")))?;
+        ctx.session.files.forget(&target);
         Ok(ToolOutput {
             content: format!("deleted {shown}"),
             change: Some(change(&shown, "deleted", &before, "")),

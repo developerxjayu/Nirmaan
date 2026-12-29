@@ -13,8 +13,9 @@ use tokio::process::Command;
 
 use crate::{parse, Tool, ToolContext, ToolError, ToolOutput};
 
-/// Bytes kept from each end of a stream.
-const KEEP: usize = 16 * 1024;
+/// Bytes kept from each end of a stream. The model sees less; the rest is in
+/// the saved output.
+const KEEP: usize = 256 * 1024;
 
 #[derive(Default)]
 struct Capture {

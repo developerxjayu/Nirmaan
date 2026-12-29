@@ -403,6 +403,14 @@ fn status(app: &App, total: usize) -> Vec<Line<'static>> {
     if queued > 0 {
         parts.push(format!("{queued} queued"));
     }
+    // Beside the model, as it is that model's window.
+    match app.usage {
+        Some((tokens, window)) if window > 0 => {
+            parts.insert(3, format!("Context: {}%", tokens * 100 / window))
+        }
+        Some((tokens, _)) => parts.insert(3, format!("Context: ~{}k", tokens / 1000)),
+        None => {}
+    }
     // Pack as many fields per line as fit.
     let mut lines: Vec<String> = Vec::new();
     for part in parts {

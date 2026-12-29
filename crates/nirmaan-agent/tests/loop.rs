@@ -12,7 +12,9 @@ use nirmaan_core::{
     Approval, Block, Event, Interactor, Message, Mode, Outcome, Profile, Question, Role,
 };
 use nirmaan_permissions::Workspace;
-use nirmaan_providers::{OnText, Provider, ProviderError, Request, Response, StopReason};
+use nirmaan_providers::{
+    ModelInfo, OnText, Provider, ProviderError, Request, Response, StopReason,
+};
 use nirmaan_store::Store;
 use nirmaan_tools::{CancellationToken, ToolContext};
 use serde_json::{json, Value};
@@ -25,6 +27,8 @@ struct Script {
     /// Repeated forever once the steps run out.
     then: Option<Vec<Block>>,
     seen: Mutex<Vec<(String, Vec<Message>)>>,
+    /// Makes every request for a summary fail.
+    no_summary: bool,
 }
 
 #[async_trait]
@@ -34,9 +38,17 @@ impl Provider for Script {
             .lock()
             .unwrap()
             .push((r.system.into(), r.messages.to_vec()));
-        let blocks = match self.steps.lock().unwrap().pop_front() {
-            Some(step) => step?,
-            None => self.then.clone().unwrap_or_else(|| say("Done.")),
+        // Requests without tools are the engine asking for a summary.
+        let blocks = if r.tools.is_empty() {
+            if self.no_summary {
+                return Err(ProviderError::Invalid("no summaries today".into()));
+            }
+            say("## Objective\nSUMMARY OF EARLIER WORK")
+        } else {
+            match self.steps.lock().unwrap().pop_front() {
+                Some(step) => step?,
+                None => self.then.clone().unwrap_or_else(|| say("Done.")),
+            }
         };
         Ok(Response {
             message: Message {
@@ -48,7 +60,7 @@ impl Provider for Script {
             output_tokens: 0,
         })
     }
-    async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
         Ok(vec![])
     }
 }
@@ -144,7 +156,8 @@ impl Setup {
                     cancel: self.cancel.clone(),
                     command_timeout: Duration::from_secs(60),
                     secret_envs: vec![],
-                    approvals: Arc::new(Mutex::new(HashSet::new())),
+                    session: Arc::default(),
+                    scratch: None,
                 },
                 follow_ups: self.follow_ups.clone(),
                 events,
@@ -387,26 +400,9 @@ async fn a_new_session_gets_the_project_notes() {
         .contains("Uses plain CSS"));
 }
 
-#[tokio::test]
-async fn long_conversations_are_compacted_without_orphaning_results() {
-    let mut setup = Setup::new();
-    setup.limits.context_tokens = 2_000;
-    std::fs::write(setup.root().join("big"), "line of text\n".repeat(400)).unwrap();
-    let read = |n: u32| {
-        Ok(call(
-            &n.to_string(),
-            "read_file",
-            json!({"path": "big", "limit": 300 + n}),
-        ))
-    };
-    let run = setup
-        .run("read a lot", script((1..=5).map(read).collect()))
-        .await;
-    assert!(run
-        .events
-        .iter()
-        .any(|e| matches!(e, Event::Compacted { .. })));
-    for (_, messages) in run.script.seen.lock().unwrap().iter() {
+/// Calls and results must pair up in every request.
+fn assert_paired(script: &Script) {
+    for (_, messages) in script.seen.lock().unwrap().iter() {
         let mut open = HashSet::new();
         for block in messages.iter().flat_map(|m| &m.blocks) {
             match block {
@@ -419,4 +415,130 @@ async fn long_conversations_are_compacted_without_orphaning_results() {
         }
         assert!(open.is_empty(), "unanswered calls");
     }
+}
+
+fn sent(messages: &[Message]) -> String {
+    serde_json::to_string(messages).unwrap()
+}
+
+/// A setup small enough that reading `big` a few times overflows it.
+fn crowded() -> Setup {
+    let mut setup = Setup::new();
+    setup.limits.context_tokens = 8_000;
+    std::fs::write(setup.root().join("big"), "line of text\n".repeat(400)).unwrap();
+    setup
+}
+
+fn read_big(n: u32) -> Step {
+    Ok(call(
+        &n.to_string(),
+        "read_file",
+        json!({"path": "big", "limit": 300 + n}),
+    ))
+}
+
+#[tokio::test]
+async fn long_conversations_are_compacted_without_orphaning_results() {
+    let setup = crowded();
+    let run = setup
+        .run("read a lot", script((1..=8).map(read_big).collect()))
+        .await;
+    assert_eq!(run.outcome, Outcome::Completed);
+    assert!(run
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::Compacted { after_tokens, before_tokens } if after_tokens < before_tokens)));
+    assert_paired(&run.script);
+    // Old output became stubs; the full history is still stored.
+    let seen = run.script.seen.lock().unwrap();
+    assert!(sent(&seen.last().unwrap().1).contains("[pruned] read_file big"));
+    let stored = sent(&setup.store.messages(&setup.session).unwrap());
+    assert!(!stored.contains("[pruned]"));
+}
+
+#[tokio::test]
+async fn the_next_task_starts_from_the_saved_context() {
+    let setup = crowded();
+    // The user's text is long enough that stubs alone cannot make room.
+    let first = format!("Audit the project. {}", "Be thorough. ".repeat(1_200));
+    let run = setup
+        .run(&first, script((1..=6).map(read_big).collect()))
+        .await;
+    assert!(run
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::Compacted { .. })));
+    let again = setup.run("And now?", script(vec![])).await;
+    let seen = again.script.seen.lock().unwrap();
+    let (_, messages) = &seen[0];
+    let request = sent(messages);
+    assert!(
+        request.contains("Earlier turns were compacted"),
+        "{request}"
+    );
+    assert!(request.contains("SUMMARY OF EARLIER WORK"));
+    assert!(request.contains("Audit the project."));
+    assert!(request.contains("And now?"));
+    // Summarised once, not again for the second task.
+    assert_eq!(seen.len(), 1);
+}
+
+#[tokio::test]
+async fn a_request_refused_as_too_long_is_shrunk_and_sent_again() {
+    let mut setup = Setup::new();
+    std::fs::write(setup.root().join("big"), "line of text\n".repeat(400)).unwrap();
+    setup.limits.max_retries = 0;
+    let run = setup
+        .run(
+            "look",
+            script(vec![
+                read_big(1),
+                read_big(2),
+                read_big(3),
+                Err(ProviderError::ContextTooLong("too long".into())),
+            ]),
+        )
+        .await;
+    assert_eq!(run.outcome, Outcome::Completed, "{}", run.summary());
+    assert!(run
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::Compacted { .. })));
+    assert_paired(&run.script);
+}
+
+#[tokio::test]
+async fn a_summary_that_cannot_be_written_still_keeps_the_facts() {
+    let setup = crowded();
+    let mut steps = vec![Ok(call(
+        "w",
+        "write_file",
+        json!({"path": "notes.txt", "content": "n"}),
+    ))];
+    steps.extend((1..=8).map(read_big));
+    let first = format!("Keep notes. {}", "Carefully. ".repeat(1_200));
+    let run = setup
+        .run(
+            &first,
+            Script {
+                no_summary: true,
+                ..script(steps)
+            },
+        )
+        .await;
+    assert_eq!(run.outcome, Outcome::Completed, "{}", run.summary());
+    let seen = run.script.seen.lock().unwrap();
+    let last = sent(&seen.last().unwrap().1);
+    assert!(last.contains("could not be generated"), "{last}");
+    assert!(last.contains("notes.txt"));
+    assert!(last.contains("Keep notes."));
+}
+
+#[tokio::test]
+async fn usage_is_reported_after_each_reply() {
+    let setup = Setup::new();
+    let run = setup.run("hi", script(vec![])).await;
+    assert!(run.events.iter().any(
+        |e| matches!(e, Event::Usage { context_tokens, window: 120_000, .. } if *context_tokens > 100)
+    ));
 }

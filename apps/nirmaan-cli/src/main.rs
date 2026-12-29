@@ -1,7 +1,6 @@
-use std::collections::HashSet;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -208,7 +207,7 @@ async fn headless(
         provider: Arc::from(provider),
         tools: Arc::new(tools(store.clone())),
         store,
-        limits: config.limits.clone(),
+        limits: config.active_limits(),
         retry_base: Duration::from_secs(1),
     };
     let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
@@ -223,7 +222,8 @@ async fn headless(
             cancel,
             command_timeout: Duration::from_secs(config.limits.command_timeout_secs),
             secret_envs: config.secret_envs(),
-            approvals: Arc::new(Mutex::new(HashSet::new())),
+            session: Arc::default(),
+            scratch: None,
         },
         follow_ups: FollowUps::default(),
         events,

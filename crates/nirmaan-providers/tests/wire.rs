@@ -56,6 +56,7 @@ async fn ask(kind: ProviderKind, url: String) -> (Result<Response, ProviderError
         id: "m".into(),
         thinking: ThinkingStyle::Effort,
         level: Some("high".into()),
+        context_window: None,
     };
     let text = Mutex::new(String::new());
     let tools = [ToolSpec {

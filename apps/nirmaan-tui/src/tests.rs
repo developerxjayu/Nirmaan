@@ -257,3 +257,23 @@ fn unrestricted_needs_a_second_yes_and_motion_can_be_reduced() {
     assert!(app.config.reduced_motion);
     assert!(find(&screen(&mut app, 80, 24), "Reduced motion").contains("on"));
 }
+
+#[test]
+fn context_use_is_shown_and_explained() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    app.apply(Event::Usage {
+        input_tokens: 30_000,
+        output_tokens: 100,
+        context_tokens: 30_000,
+        window: 120_000,
+    });
+    find(&screen(&mut app, 90, 24), "Context: 25%");
+    for c in "/context".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Enter);
+    let lines = screen(&mut app, 90, 30);
+    find(&lines, "Tool definitions");
+    find(&lines, "Compacts automatically above 102000");
+}

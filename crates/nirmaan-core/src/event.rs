@@ -114,6 +114,13 @@ pub enum Event {
         before_tokens: usize,
         after_tokens: usize,
     },
+    /// What one model reply cost, and how full the window now is.
+    Usage {
+        input_tokens: u64,
+        output_tokens: u64,
+        context_tokens: usize,
+        window: usize,
+    },
     FollowUpAccepted {
         text: String,
     },

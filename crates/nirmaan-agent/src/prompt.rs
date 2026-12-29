@@ -2,6 +2,8 @@ use nirmaan_core::Mode;
 use nirmaan_store::Store;
 use nirmaan_tools::ToolContext;
 
+use crate::context::HARNESS;
+
 pub(crate) fn system(ctx: &ToolContext, store: &Store) -> String {
     let mut out = String::from(
         "You are Nirmaan, a coding agent working in the user's terminal.\n\
@@ -62,9 +64,9 @@ pub(crate) fn system(ctx: &ToolContext, store: &Store) -> String {
 }
 
 pub(crate) fn goal_review(unverified: bool) -> String {
-    let mut text = String::from(
-        "Before finishing, check each success criterion against evidence from tool results. \
-         If any is unmet, keep working. Otherwise give the final report.",
+    let mut text = format!(
+        "{HARNESS} Before finishing, check each success criterion against evidence from tool \
+         results. If any is unmet, keep working. Otherwise give the final report."
     );
     if unverified {
         text.push_str(

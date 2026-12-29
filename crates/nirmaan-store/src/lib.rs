@@ -1,6 +1,6 @@
 //! SQLite persistence for sessions, their timelines and project notes.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,6 +21,9 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE TABLE IF NOT EXISTS notes (
     id INTEGER PRIMARY KEY, workspace TEXT NOT NULL, note TEXT NOT NULL,
     UNIQUE (workspace, note));
+CREATE TABLE IF NOT EXISTS contexts (
+    session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    through INTEGER NOT NULL, json TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS messages_session ON messages(session);
 CREATE INDEX IF NOT EXISTS events_session ON events(session);
 ";
@@ -35,6 +38,8 @@ pub struct SessionInfo {
 
 pub struct Store {
     connection: Mutex<Connection>,
+    /// Where long tool outputs are kept, beside the database.
+    outputs: PathBuf,
 }
 
 fn now() -> i64 {
@@ -85,6 +90,7 @@ impl Store {
         connection.execute_batch(SCHEMA)?;
         Ok(Self {
             connection: Mutex::new(connection),
+            outputs: path.with_file_name("outputs"),
         })
     }
 
@@ -136,7 +142,20 @@ impl Store {
     pub fn delete(&self, id: &str) -> Result<()> {
         self.db()
             .execute("DELETE FROM sessions WHERE id = ?1", [id])?;
+        self.remove_outputs(id);
         Ok(())
+    }
+
+    /// The directory for one session's full tool outputs.
+    pub fn outputs_dir(&self, id: &str) -> PathBuf {
+        self.outputs.join(file_safe(id))
+    }
+
+    fn remove_outputs(&self, id: &str) {
+        // Only ever a directory this program created for this session.
+        if !file_safe(id).is_empty() {
+            let _ = std::fs::remove_dir_all(self.outputs_dir(id));
+        }
     }
 
     /// Forget the conversation. Project notes are separate and stay.
@@ -144,15 +163,20 @@ impl Store {
         let db = self.db();
         db.execute("DELETE FROM messages WHERE session = ?1", [id])?;
         db.execute("DELETE FROM events WHERE session = ?1", [id])?;
+        db.execute("DELETE FROM contexts WHERE session = ?1", [id])?;
+        drop(db);
+        self.remove_outputs(id);
         Ok(())
     }
 
-    pub fn append_message(&self, id: &str, message: &Message) -> Result<()> {
+    /// Returns the message's position, which only ever increases.
+    pub fn append_message(&self, id: &str, message: &Message) -> Result<i64> {
         let db = self.db();
         db.execute(
             "INSERT INTO messages (session, json) VALUES (?1, ?2)",
             params![id, serde_json::to_string(message)?],
         )?;
+        let seq = db.last_insert_rowid();
         // The first thing the user says names the session.
         let title: String = if message.role == Role::User {
             let line = message.text();
@@ -165,7 +189,48 @@ impl Store {
              title = CASE WHEN title = '' THEN ?3 ELSE title END WHERE id = ?1",
             params![id, now(), title],
         )?;
+        Ok(seq)
+    }
+
+    /// Messages stored after position `through`, with their positions.
+    pub fn messages_after(&self, id: &str, through: i64) -> Result<Vec<(i64, Message)>> {
+        let db = self.db();
+        let mut statement = db.prepare(
+            "SELECT seq, json FROM messages WHERE session = ?1 AND seq > ?2 ORDER BY seq",
+        )?;
+        let rows = statement.query_map(params![id, through], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (seq, json) = row?;
+            if let Ok(message) = serde_json::from_str(&json) {
+                out.push((seq, message));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Keep the compacted form of the conversation up to position `through`.
+    /// The full history stays in `messages`.
+    pub fn save_context(&self, id: &str, through: i64, json: &str) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO contexts (session, through, json) VALUES (?1, ?2, ?3)
+             ON CONFLICT(session) DO UPDATE SET through = ?2, json = ?3",
+            params![id, through, json],
+        )?;
         Ok(())
+    }
+
+    pub fn load_context(&self, id: &str) -> Result<Option<(i64, String)>> {
+        Ok(self
+            .db()
+            .query_row(
+                "SELECT through, json FROM contexts WHERE session = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
     }
 
     pub fn messages(&self, id: &str) -> Result<Vec<Message>> {
@@ -261,6 +326,13 @@ impl Store {
         }
         Ok(out)
     }
+}
+
+/// Ids are UUIDs; anything else is reduced so it cannot leave its directory.
+fn file_safe(id: &str) -> String {
+    id.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect()
 }
 
 fn session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionInfo> {

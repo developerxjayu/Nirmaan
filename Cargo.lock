@@ -1255,12 +1255,14 @@ dependencies = [
 name = "nirmaan-agent"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-trait",
  "nirmaan-core",
  "nirmaan-permissions",
  "nirmaan-providers",
  "nirmaan-store",
  "nirmaan-tools",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

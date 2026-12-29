@@ -1,18 +1,17 @@
 //! State, input handling and the running task.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use nirmaan_agent::{tools, Engine, FollowUps, Task};
+use nirmaan_agent::{context_report, tools, Engine, FollowUps, Task};
 use nirmaan_core::config::Config;
 use nirmaan_core::{Approval, Event, Interactor, Outcome, Question, StepStatus};
 use nirmaan_permissions::Workspace;
-use nirmaan_providers::connect;
+use nirmaan_providers::{connect, ModelInfo};
 use nirmaan_store::{SessionInfo, Store};
-use nirmaan_tools::{CancellationToken, ToolContext};
+use nirmaan_tools::{CancellationToken, SessionState, ToolContext};
 use ratatui::crossterm::event::{
     Event as Term, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
@@ -38,7 +37,7 @@ const DIALOG_QUIET: Duration = Duration::from_millis(600);
 pub enum Request {
     Approve(String, oneshot::Sender<Approval>),
     Ask(Question, oneshot::Sender<Option<Vec<String>>>),
-    Models(String, Result<Vec<String>, String>),
+    Models(String, Result<Vec<ModelInfo>, String>),
 }
 
 struct Bridge(UnboundedSender<Request>);
@@ -122,7 +121,10 @@ pub struct App {
     slash_dismissed: bool,
     pub follow_ups: FollowUps,
     pub running: Option<Running>,
-    approvals: Arc<Mutex<HashSet<String>>>,
+    /// Approvals and file records for the open session.
+    state: Arc<SessionState>,
+    /// Estimated tokens in the context and the budget they count against.
+    pub usage: Option<(usize, usize)>,
     /// Set while a new dialog is still ignoring typing: when it last saw some.
     pub(crate) guard: Option<Instant>,
     /// Ticks the task has been finished without saying so.
@@ -165,7 +167,8 @@ impl App {
             slash_dismissed: false,
             follow_ups: FollowUps::default(),
             running: None,
-            approvals: Arc::default(),
+            state: Arc::default(),
+            usage: None,
             guard: None,
             silent: 0,
             scroll: 0,
@@ -214,7 +217,8 @@ impl App {
         self.live.clear();
         self.focus = None;
         self.scroll = 0;
-        self.approvals.lock().expect("approvals").clear();
+        self.usage = None;
+        self.state = Arc::default();
     }
 
     pub(crate) fn switch_session(&mut self, id: &str) {
@@ -273,13 +277,27 @@ impl App {
             self.follow_ups.lock().expect("queue").push_back(prompt);
             return;
         }
+        self.launch(prompt, false);
+    }
+
+    /// Compact the open session, keeping what `focus` describes.
+    pub(crate) fn compact(&mut self, focus: String) {
+        if self.session.is_none() {
+            return self.notice("Nothing to compact yet.");
+        }
+        self.launch(focus, true);
+    }
+
+    /// Start the engine on a task, or on compacting the session.
+    fn launch(&mut self, prompt: String, compact: bool) {
         let provider = self
             .config
             .active()
             .and_then(|(provider, model)| connect(provider, model).map_err(anyhow::Error::from));
         let Some(provider) = self.report(provider) else {
-            self.input = prompt.chars().collect();
-            self.cursor = self.input.len();
+            if !compact {
+                self.set_input(&prompt);
+            }
             return;
         };
         if self.session.is_none() {
@@ -294,30 +312,59 @@ impl App {
             provider: Arc::from(provider),
             tools: Arc::new(tools(self.store.clone())),
             store: self.store.clone(),
-            limits: self.config.limits.clone(),
+            limits: self.config.active_limits(),
             retry_base: Duration::from_secs(1),
         };
         let task = Task {
             session,
             prompt,
-            context: ToolContext {
-                workspace: self.workspace.clone(),
-                mode: self.config.mode,
-                profile: self.config.permissions,
-                interactor: Arc::new(Bridge(self.requests.clone())),
-                cancel: cancel.clone(),
-                command_timeout: Duration::from_secs(self.config.limits.command_timeout_secs),
-                secret_envs: self.config.secret_envs(),
-                approvals: self.approvals.clone(),
-            },
+            context: self.tool_context(cancel.clone()),
             follow_ups: self.follow_ups.clone(),
             events: self.events.clone(),
         };
         self.scroll = 0;
+        if compact {
+            self.notice("Compacting the context…");
+        }
         self.running = Some(Running {
             cancel,
-            handle: tokio::spawn(async move { engine.run(task).await }),
+            handle: tokio::spawn(async move {
+                if compact {
+                    engine.compact_session(task).await
+                } else {
+                    engine.run(task).await
+                }
+            }),
         });
+    }
+
+    fn tool_context(&self, cancel: CancellationToken) -> ToolContext {
+        ToolContext {
+            workspace: self.workspace.clone(),
+            mode: self.config.mode,
+            profile: self.config.permissions,
+            interactor: Arc::new(Bridge(self.requests.clone())),
+            cancel,
+            command_timeout: Duration::from_secs(self.config.limits.command_timeout_secs),
+            secret_envs: self.config.secret_envs(),
+            session: self.state.clone(),
+            scratch: None,
+        }
+    }
+
+    pub(crate) fn show_context(&mut self) {
+        let mut ctx = self.tool_context(CancellationToken::new());
+        ctx.scratch = self.session.as_deref().map(|s| self.store.outputs_dir(s));
+        let report = context_report(
+            &self.store,
+            &tools(self.store.clone()),
+            &ctx,
+            &self.config.active_limits(),
+            self.session.as_deref(),
+        );
+        if let Some(report) = self.report(report) {
+            self.notice(report);
+        }
     }
 
     /// Put unsent follow-ups back in the input box, so none is lost or sent
@@ -531,6 +578,11 @@ impl App {
                 String::new(),
                 None,
             ),
+            Event::Usage {
+                context_tokens,
+                window,
+                ..
+            } => self.usage = Some((context_tokens, window)),
             Event::FollowUpAccepted { text } => {
                 self.demote_held();
                 self.item(format!("Your follow-up: {text}"), State::Note, text, None);
@@ -884,6 +936,6 @@ impl App {
     }
 
     pub(crate) fn reset_grants(&mut self) {
-        self.approvals.lock().expect("approvals").clear();
+        self.state.approvals.lock().expect("approvals").clear();
     }
 }

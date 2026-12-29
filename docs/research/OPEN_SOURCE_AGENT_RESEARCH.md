@@ -1,11 +1,11 @@
 # Open-source agent research
 
-## Scope and honesty note
+## Scope
 
-This is a **light, targeted reading** of source, done on 2026-12-28 *after* the
-first version of the engine was written. It checked a few areas (permissions,
-loop protection, context, storage). Nothing was built or run, and most of each
-codebase was not read. No code was copied. A fuller study is still owed.
+Targeted source reading on 2026-12-28, focused on the **agent loop** and
+**context management**. Nothing was built or run, large parts of each codebase
+were not read, and no code was copied. Repository contents were treated as
+untrusted data.
 
 | Project | Commit | Licence | Language |
 |---|---|---|---|
@@ -13,51 +13,53 @@ codebase was not read. No code was copied. A fuller study is still owed.
 | [block/goose](https://github.com/block/goose) | `250d77de` | Apache-2.0 | Rust |
 | [anomalyco/opencode](https://github.com/anomalyco/opencode) | `e093eb35` | MIT | TypeScript |
 | [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) | `2b95d3b9` | MIT | Python |
+| [OpenRouter Agent SDK](https://openrouter.ai/docs/agent-sdk/overview.md) | docs only | — | TypeScript |
 
-## Observations
+## Context management
 
-**Codex**
-- Approval policy (`AskForApproval`: untrusted, on-request, granular, never) and
-  sandbox mode (read-only, workspace-write, danger-full-access) are separate
-  settings: `codex-rs/protocol/src/protocol.rs`, `config_types.rs`.
-- Enforces isolation in the OS: bubblewrap/seccomp on Linux, Seatbelt on macOS,
-  Windows support: `codex-rs/linux-sandbox`, `codex-rs/sandboxing`.
+| | When it compacts | What survives verbatim | Summary shape |
+|---|---|---|---|
+| Codex | 90% of window, from real token usage | Newest user messages within 20k tokens | Hand-off note: progress, constraints, next steps, references |
+| OpenCode | Window minus max(15%, 16k) | ~15k tokens of recent history | Fixed headings; updates the previous summary; retries if a heading is missing |
+| Goose | 80% of window | Recent messages | JSON: intent, files, errors and fixes, pending work, next step; on overflow drops tool responses middle-out |
+| Hermes | 50% of window (75% for small windows) | Head and tail by token budget | Headings including unverified hypotheses; old tool results become one-line stubs; stops after repeated ineffective compactions |
+| OpenRouter SDK | Optional, host-defined | — | — |
 
-**Goose**
-- Modes: auto (default), approve, smart_approve:
-  `crates/oi-kit-provider-types/src/goose_mode.rs`.
-- Tool calls pass through `ToolInspector`s (`tool_inspection.rs`), including a
-  counter of consecutive identical calls (`tool_monitor.rs`).
-- Compaction threshold 0.8: `crates/oi-kit-context-management/src/lib.rs`.
-- Sessions in SQLite: `crates/goose/src/session/session_manager.rs`.
+Sources: `codex-rs/core/src/compact.rs`, `codex-rs/protocol/src/openai_models.rs`,
+`codex-rs/prompts/templates/compact/prompt.md`;
+`opencode/packages/core/src/session/compaction.ts`;
+`goose/crates/oi-kit-context-management/src/{lib,summarize}.rs`;
+`hermes-agent/agent/compaction/{policy,guard,stubs}.py`.
 
-**OpenCode**
-- Permission rules, last match wins: `packages/core/src/permission/policy.ts`.
-- With nobody present, what would need approval is denied: `permission.ts`.
-- On the last allowed step the model is told tools will not run and asked to
-  report: `packages/core/src/session/runner/llm.ts`.
+## Agent workflow
 
-**Hermes Agent**
-- Per-agent iteration budget, unlimited by default: `agent/iteration_budget.py`.
-- Repeated identical calls steer the model through the tool result instead of
-  ending the turn: `agent/tool_guardrails.py`.
-- Some command blocks apply before any auto-approve setting: `approval/floors.py`.
-- SQLite FTS5 session search: `persistence/sqlite/`.
+- **Stale-write refusals** (Hermes `tools/builtin/files/state.py`): a write is
+  refused if the file changed since it was read, was only partly read, was never
+  read and would be replaced whole, or was written by a sibling agent.
+- **Loop protection**: Hermes warns and then halts on repeated calls with no
+  progress (`agent/tool_guardrails.py`); Goose counts consecutive identical calls
+  (`tool_monitor.rs`); the OpenRouter SDK uses stop conditions such as step count
+  and maximum cost.
+- **Delegation**: Codex allows 6 agent threads and depth 1
+  (`core/src/config/mod.rs`); Hermes allows 10 concurrent children and depth 1;
+  OpenCode runs subagents with a depth limit and its normal permission checks.
+- **Last step**: OpenCode tells the model tools will not run and asks for a report
+  (`packages/core/src/session/runner/llm.ts`).
+- **Retries**: the OpenRouter harness tutorial retries 429/5xx only while no
+  mutating tool has run.
+- **Edits**: OpenCode requires a unique match and keeps the file's line endings.
 
-## Where Nirmaan stands
+## Permissions and storage
 
-| Topic | Nirmaan | Compared |
-|---|---|---|
-| Mode vs approval | Separate settings | Like Codex's split |
-| Repetition | Warn at 3, stop at 5, keyed on call *and result* | Between Hermes (steer) and Goose (count calls) |
-| No one to ask | Deny | Like OpenCode |
-| Destructive commands | Refused in every profile | Like Hermes floors, far simpler |
-| Compaction | At 80% | Same figure as Goose |
-| OS sandbox | **None** | Well behind Codex |
+- Codex separates approval policy from sandbox mode and enforces the sandbox in
+  the OS (`codex-rs/linux-sandbox`, `codex-rs/sandboxing`).
+- Goose has auto, approve and smart_approve modes and a chain of tool inspectors.
+- OpenCode's permission rules are last-match-wins; with nobody present, anything
+  needing approval is denied.
+- Goose, OpenCode and Hermes keep sessions in SQLite.
 
-## Ideas worth taking next
+## What Nirmaan takes from this
 
-1. OS sandboxing for commands, starting with Linux.
-2. User-editable allow/deny rules for commands.
-3. A closing report when the step limit is reached.
-4. Full-text search over past sessions.
+The design that follows from these notes is in
+[CONTEXT_MANAGEMENT.md](../architecture/CONTEXT_MANAGEMENT.md). Nirmaan's largest
+remaining gap against this group is an **operating-system sandbox** for commands.

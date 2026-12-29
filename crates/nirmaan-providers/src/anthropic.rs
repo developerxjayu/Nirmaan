@@ -8,7 +8,7 @@ use nirmaan_core::{Block, Message, Role};
 use serde_json::{json, Value};
 
 use crate::http::{arguments, Http};
-use crate::{OnText, Provider, ProviderError, Request, Response, StopReason};
+use crate::{ModelInfo, OnText, Provider, ProviderError, Request, Response, StopReason};
 
 pub(crate) struct Anthropic {
     http: Http,
@@ -247,16 +247,16 @@ impl Provider for Anthropic {
         turn.finish(self.model.key())
     }
 
-    async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
         let response = self
             .http
             .send(self.http.get("/v1/models?limit=1000"))
             .await?;
-        model_ids(response).await
+        models(response).await
     }
 }
 
-pub(crate) async fn model_ids(response: reqwest::Response) -> Result<Vec<String>, ProviderError> {
+pub(crate) async fn models(response: reqwest::Response) -> Result<Vec<ModelInfo>, ProviderError> {
     let text = response
         .text()
         .await
@@ -267,6 +267,21 @@ pub(crate) async fn model_ids(response: reqwest::Response) -> Result<Vec<String>
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|m| m["id"].as_str().map(Into::into))
+        .filter_map(|m| {
+            // Servers that report a window do so under different names.
+            let window = [
+                "context_length",
+                "context_window",
+                "max_input_tokens",
+                "max_context_length",
+            ]
+            .iter()
+            .find_map(|k| m[*k].as_u64())
+            .filter(|n| *n > 0);
+            Some(ModelInfo {
+                id: m["id"].as_str()?.into(),
+                context_window: window.map(|n| n as usize),
+            })
+        })
         .collect())
 }

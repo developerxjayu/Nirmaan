@@ -52,7 +52,7 @@ impl Tool for AskUser {
         };
         let answer = tokio::select! {
             _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
-            answer = ctx.interactor.ask(question) => answer,
+            answer = ctx.ask(question) => answer,
         };
         Ok(ToolOutput::text(match answer {
             Some(a) => format!("The user answered: {}", a.join(", ")),

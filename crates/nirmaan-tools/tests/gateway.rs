@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,7 +31,8 @@ fn context(dir: &std::path::Path, mode: Mode, answer: Approval) -> (ToolContext,
         cancel: CancellationToken::new(),
         command_timeout: Duration::from_secs(30),
         secret_envs: vec![],
-        approvals: Arc::new(std::sync::Mutex::new(HashSet::new())),
+        session: Arc::default(),
+        scratch: None,
     };
     (ctx, user)
 }
@@ -147,4 +147,131 @@ async fn search_skips_credential_files() {
         .await
         .unwrap();
     assert!(out.content.contains("a.txt") && !out.content.contains(".env"));
+}
+
+#[tokio::test]
+async fn files_cannot_be_overwritten_without_having_seen_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("notes.txt");
+    std::fs::write(&file, "written by the user\n").unwrap();
+    let tools = Registry::builtin();
+    let (ctx, _) = context(dir.path(), Mode::Build, Approval::Once);
+    let replace = json!({"path": "notes.txt", "content": "mine\n"});
+
+    let refused = tools.execute("write_file", replace.clone(), &ctx).await;
+    assert!(refused.unwrap_err().to_string().contains("not read it"));
+
+    tools
+        .execute("read_file", json!({"path": "notes.txt"}), &ctx)
+        .await
+        .unwrap();
+    // The user edits it after the agent read it.
+    std::fs::write(&file, "the user's newer text\n").unwrap();
+    for (tool, input) in [
+        ("write_file", replace.clone()),
+        (
+            "edit_file",
+            json!({"path": "notes.txt", "old": "text", "new": "x"}),
+        ),
+        ("delete_file", json!({"path": "notes.txt"})),
+    ] {
+        let error = tools.execute(tool, input, &ctx).await.unwrap_err();
+        assert!(
+            error.to_string().contains("changed on disk"),
+            "{tool}: {error}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "the user's newer text\n"
+    );
+
+    tools
+        .execute("read_file", json!({"path": "notes.txt"}), &ctx)
+        .await
+        .unwrap();
+    tools.execute("write_file", replace, &ctx).await.unwrap();
+    // Its own write counts as having seen the file.
+    tools
+        .execute(
+            "write_file",
+            json!({"path": "notes.txt", "content": "again\n"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn long_files_are_paged_and_a_page_is_not_enough_to_replace_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let text: String = (1..=5_000).map(|n| format!("line {n}\n")).collect();
+    std::fs::write(dir.path().join("long"), &text).unwrap();
+    let tools = Registry::builtin();
+    let (ctx, _) = context(dir.path(), Mode::Build, Approval::Once);
+
+    let first = tools
+        .execute("read_file", json!({"path": "long"}), &ctx)
+        .await
+        .unwrap()
+        .content;
+    assert!(
+        first.starts_with("[Lines 1-2000 of 5000. Use offset=2001"),
+        "{}",
+        &first[..80]
+    );
+    let later = tools
+        .execute("read_file", json!({"path": "long", "offset": 4_999}), &ctx)
+        .await
+        .unwrap()
+        .content;
+    assert_eq!(later, "[Lines 4999-5000 of 5000.]\nline 4999\nline 5000\n");
+
+    let replace = json!({"path": "long", "content": "short"});
+    let error = tools
+        .execute("write_file", replace, &ctx)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("only part"), "{error}");
+    let edit = json!({"path": "long", "old": "line 42\n", "new": "line forty-two\n"});
+    tools.execute("edit_file", edit, &ctx).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_long_output_is_saved_and_can_be_read_without_asking() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let tools = Registry::builtin();
+    let (mut ctx, user) = context(dir.path(), Mode::Build, Approval::Session);
+    ctx.scratch = Some(state.path().join("outputs"));
+    let print = if cfg!(windows) {
+        "1..9000 | ForEach-Object { \"row $_\" }"
+    } else {
+        "i=1; while [ $i -le 9000 ]; do echo row $i; i=$((i+1)); done"
+    };
+
+    let out = tools
+        .execute("run_command", json!({"command": print}), &ctx)
+        .await
+        .unwrap()
+        .content;
+    assert!(out.len() < 32_000 && out.contains("characters omitted"));
+    let path = out
+        .split("Full output saved to ")
+        .nth(1)
+        .and_then(|rest| rest.split(". Use search_files").next())
+        .expect("a saved path");
+
+    let found = tools
+        .execute(
+            "search_files",
+            json!({"pattern": "^row 4500$", "path": path}),
+            &ctx,
+        )
+        .await
+        .unwrap()
+        .content;
+    assert!(found.contains("row 4500"), "{found}");
+    // Only the command needed approval.
+    assert_eq!(user.1.load(Ordering::SeqCst), 1);
 }

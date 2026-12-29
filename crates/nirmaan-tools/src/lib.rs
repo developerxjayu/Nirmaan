@@ -4,17 +4,21 @@
 //! the same permission checks.
 
 mod fs;
+mod session;
 mod shell;
 mod user;
 
-use std::collections::{BTreeMap, HashSet};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use nirmaan_core::{Approval, Interactor, Mode, PlanStep, Profile, ToolSpec};
+use nirmaan_core::{Approval, Interactor, Mode, PlanStep, Profile, Question, ToolSpec};
 use nirmaan_permissions::{Action, Decision, Policy, Resolved, Workspace};
 use serde_json::Value;
+pub use session::{Files, SessionState};
 pub use tokio_util::sync::CancellationToken;
 
 pub const MAX_OUTPUT_CHARS: usize = 30_000;
@@ -66,8 +70,9 @@ pub struct ToolContext {
     pub command_timeout: Duration,
     /// Removed from child processes and redacted from output.
     pub secret_envs: Vec<String>,
-    /// "Allow for this session" grants.
-    pub approvals: Arc<Mutex<HashSet<String>>>,
+    pub session: Arc<SessionState>,
+    /// Where this session's long outputs are saved. Readable without asking.
+    pub scratch: Option<PathBuf>,
 }
 
 impl ToolContext {
@@ -79,6 +84,46 @@ impl ToolContext {
 
     fn resolve(&self, path: &str) -> Result<Resolved, ToolError> {
         self.workspace()?.resolve(path).map_err(ToolError::Invalid)
+    }
+
+    /// As [`Self::resolve`], also treating saved outputs as inside.
+    fn resolve_read(&self, path: &str) -> Result<Resolved, ToolError> {
+        let mut resolved = self.resolve(path)?;
+        if let Some(Ok(scratch)) = self.scratch.as_deref().map(Path::canonicalize) {
+            resolved.inside |= resolved.path.starts_with(scratch);
+        }
+        Ok(resolved)
+    }
+
+    /// Ask the user, one question at a time.
+    pub(crate) async fn ask(&self, question: Question) -> Option<Vec<String>> {
+        let _turn = self.session.asking.lock().await;
+        self.interactor.ask(question).await
+    }
+
+    /// Keep a long text where the agent can still reach it.
+    pub fn save_output(&self, content: &str) -> Option<PathBuf> {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let dir = self.scratch.as_deref()?;
+        std::fs::create_dir_all(dir).ok()?;
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or_default();
+        let path = dir.join(format!(
+            "output-{millis}-{}.txt",
+            COUNT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            options.mode(0o600);
+        }
+        std::io::Write::write_all(&mut options.open(&path).ok()?, content.as_bytes()).ok()?;
+        path.canonicalize().ok()
     }
 
     fn redact(&self, mut text: String) -> String {
@@ -100,6 +145,11 @@ pub trait Tool: Send + Sync {
     /// Whether read-only modes should hide this tool.
     fn mutates(&self) -> bool {
         false
+    }
+
+    /// Whether a long result is saved in full. Tools that page do not need it.
+    fn spills(&self) -> bool {
+        true
     }
 
     /// Whether it needs a project directory.
@@ -179,7 +229,18 @@ impl Registry {
                 Decision::Deny(reason) => return Err(ToolError::Denied(reason)),
                 Decision::Ask => {
                     let key = action.approval_key();
-                    if ctx.approvals.lock().expect("approvals").contains(&key) {
+                    let _turn = tokio::select! {
+                        _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
+                        turn = ctx.session.asking.lock() => turn,
+                    };
+                    // Checked after waiting: an earlier question may have granted it.
+                    if ctx
+                        .session
+                        .approvals
+                        .lock()
+                        .expect("approvals")
+                        .contains(&key)
+                    {
                         continue;
                     }
                     let description = action.describe();
@@ -190,7 +251,8 @@ impl Registry {
                     match answer {
                         Approval::Once => {}
                         Approval::Session => {
-                            ctx.approvals.lock().expect("approvals").insert(key);
+                            let mut approvals = ctx.session.approvals.lock().expect("approvals");
+                            approvals.insert(key);
                         }
                         Approval::Deny => {
                             return Err(ToolError::Denied("the user declined".into()))
@@ -202,8 +264,19 @@ impl Registry {
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
+        let spills = tool.spills();
         let mut output = tool.run(input, ctx).await?;
-        output.content = truncate(ctx.redact(output.content), MAX_OUTPUT_CHARS);
+        let content = ctx.redact(std::mem::take(&mut output.content));
+        let saved = (spills && content.chars().count() > MAX_OUTPUT_CHARS)
+            .then(|| ctx.save_output(&content))
+            .flatten();
+        output.content = truncate(content, MAX_OUTPUT_CHARS);
+        if let Some(path) = saved {
+            output.content.push_str(&format!(
+                "\n[Full output saved to {}. Use search_files or read_file on it for the omitted part.]",
+                path.display()
+            ));
+        }
         if let Some(change) = &mut output.change {
             change.diff = truncate(ctx.redact(std::mem::take(&mut change.diff)), 12_000);
         }

@@ -3,7 +3,7 @@
 use nirmaan_core::config::{ModelConfig, ProviderConfig, ProviderKind, ThinkingStyle};
 use nirmaan_core::{Approval, Mode, Profile, Question};
 use nirmaan_permissions::Workspace;
-use nirmaan_providers::connect;
+use nirmaan_providers::{connect, ModelInfo};
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use tokio::sync::oneshot;
 
@@ -19,6 +19,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/new", "Start a new session"),
     ("/workspace", "Select the project directory"),
     ("/memory", "Inspect and delete project notes"),
+    ("/context", "Show where the context window goes"),
+    ("/compact", "Summarise older turns now; add what to keep"),
     ("/agent-config", "Limits, timeouts and animation"),
     ("/queue", "Remove queued follow-up messages"),
     ("/export", "Save this session as Markdown"),
@@ -41,8 +43,8 @@ pub enum Act {
     ModelSource(String),
     Discover(String),
     TypeModel(String),
-    NewModel(String, String),
-    Thinking(String, String, ThinkingStyle),
+    NewModel(String, String, Option<usize>),
+    Thinking(String, String, Option<usize>, ThinkingStyle),
     AddProvider,
     ProviderKind(String, ProviderKind),
     NewSession,
@@ -161,12 +163,15 @@ pub fn rename_prompt(id: String, title: String) -> Overlay {
     prompt("Rename session", title, Field::Rename(id))
 }
 
-pub fn discovered(provider: &str, models: Vec<String>) -> Menu {
+pub fn discovered(provider: &str, models: Vec<ModelInfo>) -> Menu {
     let items = models
         .into_iter()
-        .map(|id| {
-            let act = Act::NewModel(provider.into(), id.clone());
-            (id, String::new(), act)
+        .map(|model| {
+            let window = model
+                .context_window
+                .map_or(String::new(), |w| format!("{}k context", w / 1000));
+            let act = Act::NewModel(provider.into(), model.id.clone(), model.context_window);
+            (model.id, window, act)
         })
         .collect();
     Menu::new(format!("Models from {provider} (type to filter)"), items)
@@ -282,7 +287,12 @@ fn help(app: &mut App) {
 pub fn run(app: &mut App, line: &str) {
     let name = line.split_whitespace().next().unwrap_or("");
     let busy = app.running.is_some();
-    if busy && matches!(name, "/new" | "/session" | "/workspace" | "/clear") {
+    if busy
+        && matches!(
+            name,
+            "/new" | "/session" | "/workspace" | "/clear" | "/compact"
+        )
+    {
         app.notice("Interrupt the current task first (Esc).");
         return;
     }
@@ -311,6 +321,11 @@ pub fn run(app: &mut App, line: &str) {
                 .collect(),
         ),
         "/sessions" => return app.open_sidebar(),
+        "/context" => return app.show_context(),
+        "/compact" => {
+            let focus = line[name.len()..].trim().to_string();
+            return app.compact(focus);
+        }
         "/session" => Menu::new(
             "Session management",
             [
@@ -520,6 +535,7 @@ fn choose(app: &mut App, act: Act) {
                 id: String::new(),
                 thinking: ThinkingStyle::None,
                 level: None,
+                context_window: None,
             };
             let connected = connect(config, &placeholder);
             let requests = app.requests.clone();
@@ -536,7 +552,7 @@ fn choose(app: &mut App, act: Act) {
             app.overlays
                 .push(prompt("Model id", "", Field::ModelId(provider)));
         }
-        Act::NewModel(provider, id) => {
+        Act::NewModel(provider, id, window) => {
             let items = [
                 (ThinkingStyle::None, "none", "No reasoning control"),
                 (ThinkingStyle::Effort, "effort", "Named effort levels"),
@@ -548,7 +564,7 @@ fn choose(app: &mut App, act: Act) {
             ]
             .into_iter()
             .map(|(style, label, about)| {
-                let act = Act::Thinking(provider.clone(), id.clone(), style);
+                let act = Act::Thinking(provider.clone(), id.clone(), window, style);
                 (label.to_string(), about.to_string(), act)
             })
             .collect();
@@ -557,12 +573,13 @@ fn choose(app: &mut App, act: Act) {
                 items,
             )));
         }
-        Act::Thinking(provider, id, thinking) => {
+        Act::Thinking(provider, id, context_window, thinking) => {
             let model = ModelConfig {
                 provider,
                 id,
                 thinking,
                 level: None,
+                context_window,
             };
             let key = model.key();
             app.config.models.retain(|m| m.key() != key);
@@ -671,7 +688,7 @@ fn submit_prompt(app: &mut App, field: Field, value: String) {
             Err(_) => app.notice("Enter a whole number."),
         },
         Field::ModelId(provider) if !value.is_empty() => {
-            choose(app, Act::NewModel(provider, value))
+            choose(app, Act::NewModel(provider, value, None))
         }
         Field::ProviderName => {
             if value.is_empty() || value.contains(['/', ' ']) {

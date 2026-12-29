@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use nirmaan_core::config::{ModelConfig, ProviderConfig, ProviderKind};
 use nirmaan_core::{Message, ToolSpec};
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct Request<'a> {
     pub system: &'a str,
     pub messages: &'a [Message],
@@ -65,6 +65,13 @@ impl ProviderError {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelInfo {
+    pub id: String,
+    /// Only when the endpoint says; never guessed.
+    pub context_window: Option<usize>,
+}
+
 pub type OnText<'a> = &'a (dyn Fn(&str) + Send + Sync);
 
 #[async_trait]
@@ -76,8 +83,8 @@ pub trait Provider: Send + Sync {
         on_text: OnText<'_>,
     ) -> Result<Response, ProviderError>;
 
-    /// Model ids the endpoint advertises.
-    async fn list_models(&self) -> Result<Vec<String>, ProviderError>;
+    /// Models the endpoint advertises.
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError>;
 }
 
 pub fn connect(

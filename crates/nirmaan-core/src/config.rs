@@ -121,6 +121,9 @@ pub struct ModelConfig {
     pub thinking: ThinkingStyle,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<String>,
+    /// The model's context window in tokens, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<usize>,
 }
 
 impl ModelConfig {
@@ -187,6 +190,7 @@ impl Default for Config {
                 id: "claude-sonnet-5-6".into(),
                 thinking: ThinkingStyle::Effort,
                 level: None,
+                context_window: None,
             }],
         }
     }
@@ -224,6 +228,17 @@ impl Config {
             .find(|p| p.name == model.provider)
             .with_context(|| format!("provider `{}` is not configured", model.provider))?;
         Ok((provider, model))
+    }
+
+    /// Limits with the context budget narrowed to the active model's window.
+    pub fn active_limits(&self) -> Limits {
+        let mut limits = self.limits.clone();
+        if let Some(window) = self.active().ok().and_then(|(_, m)| m.context_window) {
+            if limits.context_tokens == 0 || window < limits.context_tokens {
+                limits.context_tokens = window;
+            }
+        }
+        limits
     }
 
     /// Environment variables that hold secrets.

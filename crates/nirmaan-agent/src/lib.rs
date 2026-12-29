@@ -9,13 +9,15 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use context::{Budget, Context, Trigger, HARNESS};
 use nirmaan_core::config::Limits;
 use nirmaan_core::{Block, Event, Message, Mode, Outcome, Role};
-use nirmaan_providers::{Provider, ProviderError, Request, Response, StopReason};
+use nirmaan_providers::{OnText, Provider, ProviderError, Request, Response, StopReason};
 use nirmaan_store::Store;
 use nirmaan_tools::{Registry, ToolContext, ToolError};
 use tokio::sync::mpsc::UnboundedSender;
 
+pub use context::report as context_report;
 pub use memory::Remember;
 
 /// Messages typed while the agent is working.
@@ -48,6 +50,15 @@ pub struct Task {
     pub context: ToolContext,
     pub follow_ups: FollowUps,
     pub events: UnboundedSender<Event>,
+}
+
+/// One agent's run.
+pub(crate) struct Run {
+    /// Where messages and events are saved, if anywhere.
+    session: Option<String>,
+    ctx: ToolContext,
+    follow_ups: FollowUps,
+    events: UnboundedSender<Event>,
 }
 
 enum Stop {
@@ -88,9 +99,22 @@ impl Evidence {
 }
 
 impl Engine {
+    fn start(&self, task: Task) -> (Run, String) {
+        let mut ctx = task.context;
+        ctx.scratch = Some(self.store.outputs_dir(&task.session));
+        let run = Run {
+            session: Some(task.session),
+            ctx,
+            follow_ups: task.follow_ups,
+            events: task.events,
+        };
+        (run, task.prompt)
+    }
+
     pub async fn run(&self, task: Task) -> Outcome {
+        let (run, prompt) = self.start(task);
         let mut evidence = Evidence::default();
-        let (outcome, reason) = match self.drive(&task, &mut evidence).await {
+        let (outcome, reason) = match self.drive(&run, &prompt, &mut evidence).await {
             Ok((outcome, reason)) => (outcome, reason),
             Err(Stop::Cancelled) => (Outcome::Cancelled, "Interrupted by you.".into()),
             Err(Stop::Failed(error)) => (Outcome::Failed, error),
@@ -98,60 +122,96 @@ impl Engine {
         let summary = format!("{reason} {}", evidence.summary())
             .trim()
             .to_string();
-        self.emit(&task, Event::TaskFinished { outcome, summary });
+        self.emit(&run, Event::TaskFinished { outcome, summary });
         outcome
     }
 
-    fn emit(&self, task: &Task, event: Event) {
-        if !matches!(event, Event::TextDelta { .. }) {
-            // Losing a timeline entry must not stop the work.
-            let _ = self.store.append_event(&task.session, &event);
-        }
-        let _ = task.events.send(event);
+    /// Compact a session now, without running a task. The prompt says what to
+    /// keep and may be empty.
+    pub async fn compact_session(&self, task: Task) -> Outcome {
+        let (run, focus) = self.start(task);
+        let (outcome, summary) = match self.compact_now(&run, &focus).await {
+            Ok(Some((before, after))) => (
+                Outcome::Completed,
+                format!("Compacted the context: about {before} → {after} tokens."),
+            ),
+            Ok(None) => (Outcome::Completed, "Nothing to compact yet.".into()),
+            Err(Stop::Cancelled) => (Outcome::Cancelled, "Interrupted by you.".into()),
+            Err(Stop::Failed(error)) => (Outcome::Failed, error),
+        };
+        self.emit(&run, Event::TaskFinished { outcome, summary });
+        outcome
     }
 
-    fn record(
-        &self,
-        task: &Task,
-        history: &mut Vec<Message>,
-        message: Message,
-    ) -> Result<(), Stop> {
-        self.store
-            .append_message(&task.session, &message)
-            .map_err(|e| Stop::Failed(format!("could not save the session: {e}")))?;
-        history.push(message);
+    async fn compact_now(&self, run: &Run, focus: &str) -> Result<Option<(usize, usize)>, Stop> {
+        let mut context = self.load(run)?;
+        let system = prompt::system(&run.ctx, &self.store);
+        let tools = self.tools.specs(run.ctx.mode, run.ctx.workspace.is_some());
+        let overhead = context::overhead(&system, &tools);
+        self.compact(run, &mut context, overhead, Trigger::Manual(focus))
+            .await
+    }
+
+    fn load(&self, run: &Run) -> Result<Context, Stop> {
+        match &run.session {
+            Some(session) => Context::load(&self.store, session)
+                .map_err(|e| Stop::Failed(format!("could not load the session: {e}"))),
+            None => Ok(Context::default()),
+        }
+    }
+
+    fn emit(&self, run: &Run, event: Event) {
+        if let (Some(session), false) = (&run.session, matches!(event, Event::TextDelta { .. })) {
+            // Losing a timeline entry must not stop the work.
+            let _ = self.store.append_event(session, &event);
+        }
+        let _ = run.events.send(event);
+    }
+
+    fn record(&self, run: &Run, context: &mut Context, message: Message) -> Result<(), Stop> {
+        let seq = match &run.session {
+            Some(session) => Some(
+                self.store
+                    .append_message(session, &message)
+                    .map_err(|e| Stop::Failed(format!("could not save the session: {e}")))?,
+            ),
+            None => None,
+        };
+        context.push(message, seq);
         Ok(())
     }
 
-    fn take_follow_ups(&self, task: &Task) -> Vec<Block> {
-        let queued: Vec<String> = task.follow_ups.lock().expect("queue").drain(..).collect();
+    fn take_follow_ups(&self, run: &Run) -> Vec<Block> {
+        let queued: Vec<String> = run.follow_ups.lock().expect("queue").drain(..).collect();
         queued
             .into_iter()
             .map(|text| {
-                self.emit(task, Event::FollowUpAccepted { text: text.clone() });
+                self.emit(run, Event::FollowUpAccepted { text: text.clone() });
                 Block::Text { text }
             })
             .collect()
     }
 
-    async fn drive(&self, task: &Task, evidence: &mut Evidence) -> Result<(Outcome, String), Stop> {
-        let ctx = &task.context;
+    async fn drive(
+        &self,
+        run: &Run,
+        prompt: &str,
+        evidence: &mut Evidence,
+    ) -> Result<(Outcome, String), Stop> {
+        let ctx = &run.ctx;
         let goal = ctx.mode == Mode::Goal;
-        let mut history = self
-            .store
-            .messages(&task.session)
-            .map_err(|e| Stop::Failed(e.to_string()))?;
-        context::repair(&mut history);
+        let mut context = self.load(run)?;
         self.emit(
-            task,
+            run,
             Event::TaskStarted {
-                prompt: task.prompt.clone(),
+                prompt: prompt.into(),
             },
         );
-        self.record(task, &mut history, Message::user(&task.prompt))?;
+        self.record(run, &mut context, Message::user(prompt))?;
 
         let system = prompt::system(ctx, &self.store);
         let tools = self.tools.specs(ctx.mode, ctx.workspace.is_some());
+        let overhead = context::overhead(&system, &tools);
         let max_steps = if goal {
             self.limits.goal_max_steps
         } else {
@@ -178,16 +238,28 @@ impl Engine {
                     format!("Stopped at the {runtime}s runtime limit."),
                 ));
             }
-            self.compact(task, &mut history, &system, false).await?;
-            let response = self.call(task, &mut history, &system, &tools).await?;
+            self.compact(run, &mut context, overhead, Trigger::Auto)
+                .await?;
+            let response = self
+                .turn(run, &mut context, &system, &tools, overhead)
+                .await?;
             steps += 1;
             let text = response.message.text();
             let calls = response.message.tool_uses();
             if !response.message.blocks.is_empty() {
-                self.record(task, &mut history, response.message)?;
+                self.record(run, &mut context, response.message)?;
             }
+            self.emit(
+                run,
+                Event::Usage {
+                    input_tokens: response.input_tokens,
+                    output_tokens: response.output_tokens,
+                    context_tokens: context.tokens(overhead),
+                    window: self.limits.context_tokens,
+                },
+            );
             if !text.is_empty() {
-                self.emit(task, Event::Message { text });
+                self.emit(run, Event::Message { text });
             }
 
             if calls.is_empty() {
@@ -198,10 +270,10 @@ impl Engine {
                 if response.stop == StopReason::MaxTokens && continuations < 2 {
                     continuations += 1;
                     next.push(Block::Text {
-                        text: "Continue from where you stopped.".into(),
+                        text: format!("{HARNESS} Continue from where you stopped."),
                     });
                 }
-                next.extend(self.take_follow_ups(task));
+                next.extend(self.take_follow_ups(run));
                 // In goal mode, "done" is checked once, and again if nothing was run.
                 if next.is_empty()
                     && goal
@@ -209,7 +281,7 @@ impl Engine {
                 {
                     reviews += 1;
                     self.emit(
-                        task,
+                        run,
                         Event::Status {
                             text: "Checking the result against the objective".into(),
                         },
@@ -231,7 +303,7 @@ impl Engine {
                     role: Role::User,
                     blocks: next,
                 };
-                self.record(task, &mut history, message)?;
+                self.record(run, &mut context, message)?;
                 continue;
             }
 
@@ -247,7 +319,7 @@ impl Engine {
                     continue;
                 }
                 self.emit(
-                    task,
+                    run,
                     Event::ToolStarted {
                         id: id.clone(),
                         title: self.tools.title(&name, &input),
@@ -269,7 +341,7 @@ impl Engine {
                         Err(error) => (error.to_string(), true, None, None),
                     };
                 self.emit(
-                    task,
+                    run,
                     Event::ToolFinished {
                         id: id.clone(),
                         ok: !is_error,
@@ -278,7 +350,7 @@ impl Engine {
                     },
                 );
                 if let Some(steps) = plan {
-                    self.emit(task, Event::PlanUpdated { steps });
+                    self.emit(run, Event::PlanUpdated { steps });
                 }
                 if let (false, Some(command)) = (is_error, &command) {
                     evidence.checks.push((command.clone(), true));
@@ -291,7 +363,7 @@ impl Engine {
                     // A real change is progress, so earlier repeats no longer count.
                     repeats.clear();
                     self.emit(
-                        task,
+                        run,
                         Event::FileChanged {
                             path: change.path,
                             kind: change.kind.into(),
@@ -316,13 +388,13 @@ impl Engine {
             }
             // After an interrupt they stay queued for the user to decide.
             if !ctx.cancel.is_cancelled() {
-                results.extend(self.take_follow_ups(task));
+                results.extend(self.take_follow_ups(run));
             }
             let message = Message {
                 role: Role::User,
                 blocks: results,
             };
-            self.record(task, &mut history, message)?;
+            self.record(run, &mut context, message)?;
             if ctx.cancel.is_cancelled() {
                 return Err(Stop::Cancelled);
             }
@@ -335,43 +407,77 @@ impl Engine {
         }
     }
 
-    /// One model call, retrying only failures that can heal.
-    async fn call(
+    /// The next reply, shrinking the context if the provider says it is too long.
+    async fn turn(
         &self,
-        task: &Task,
-        history: &mut Vec<Message>,
+        run: &Run,
+        context: &mut Context,
         system: &str,
         tools: &[nirmaan_core::ToolSpec],
+        overhead: usize,
     ) -> Result<Response, Stop> {
-        let mut attempt: u32 = 0;
-        let mut compacted = false;
+        let budget = Budget::new(self.limits.context_tokens);
+        let events = run.events.clone();
+        let on_text = move |text: &str| {
+            let _ = events.send(Event::TextDelta { text: text.into() });
+        };
+        let mut shares = [0.7, 0.5, 0.35].into_iter();
         loop {
-            let events = task.events.clone();
-            let on_text = move |text: &str| {
-                let _ = events.send(Event::TextDelta { text: text.into() });
-            };
+            let messages = context.messages();
+            let raw = overhead + context::estimate(&messages);
             let request = Request {
                 system,
-                messages: history,
+                messages: &messages,
                 tools,
-                max_output_tokens: self.limits.max_output_tokens,
+                max_output_tokens: budget.reply(self.limits.max_output_tokens),
             };
-            let result = tokio::select! {
-                _ = task.context.cancel.cancelled() => return Err(Stop::Cancelled),
-                result = self.provider.complete(request, &on_text) => result,
-            };
-            let error = match result {
-                Ok(response) => return Ok(response),
+            let error = match self.request(run, request, &on_text).await? {
+                Ok(response) => {
+                    context.observe(raw, response.input_tokens);
+                    return Ok(response);
+                }
                 Err(error) => error,
             };
-            if matches!(error, ProviderError::ContextTooLong(_)) && !compacted {
-                compacted = true;
-                self.compact(task, history, system, true).await?;
-                continue;
+            let mut reduced = false;
+            if matches!(error, ProviderError::ContextTooLong(_)) {
+                for share in shares.by_ref() {
+                    let trigger = Trigger::Overflow(share);
+                    if self
+                        .compact(run, context, overhead, trigger)
+                        .await?
+                        .is_some()
+                    {
+                        reduced = true;
+                        break;
+                    }
+                }
             }
+            if !reduced {
+                return Err(Stop::Failed(error.to_string()));
+            }
+        }
+    }
+
+    /// One model request, retrying only failures that can heal.
+    pub(crate) async fn request(
+        &self,
+        run: &Run,
+        request: Request<'_>,
+        on_text: OnText<'_>,
+    ) -> Result<Result<Response, ProviderError>, Stop> {
+        let mut attempt: u32 = 0;
+        loop {
+            let result = tokio::select! {
+                _ = run.ctx.cancel.cancelled() => return Err(Stop::Cancelled),
+                result = self.provider.complete(request, on_text) => result,
+            };
+            let error = match result {
+                Ok(response) => return Ok(Ok(response)),
+                Err(error) => error,
+            };
             let limit = self.limits.max_retries;
             if !error.is_retryable() || (limit > 0 && attempt >= limit) {
-                return Err(Stop::Failed(error.to_string()));
+                return Ok(Err(error));
             }
             attempt = attempt.saturating_add(1);
             let asked = match &error {
@@ -381,7 +487,7 @@ impl Engine {
             let backoff = self.retry_base * 2u32.pow((attempt - 1).min(6));
             let delay = asked.unwrap_or_else(|| backoff.min(Duration::from_secs(60)));
             self.emit(
-                task,
+                run,
                 Event::Retry {
                     attempt,
                     delay_ms: delay.as_millis() as u64,
@@ -389,7 +495,7 @@ impl Engine {
                 },
             );
             tokio::select! {
-                _ = task.context.cancel.cancelled() => return Err(Stop::Cancelled),
+                _ = run.ctx.cancel.cancelled() => return Err(Stop::Cancelled),
                 _ = tokio::time::sleep(delay) => {}
             }
         }
