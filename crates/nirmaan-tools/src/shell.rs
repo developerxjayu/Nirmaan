@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
-use crate::{parse, Tool, ToolContext, ToolError, ToolOutput};
+use crate::{parse, process, Tool, ToolContext, ToolError, ToolOutput};
 
 /// Bytes kept from each end of a stream. The model sees less; the rest is in
 /// the saved output.
@@ -59,40 +59,72 @@ fn drain(
     })
 }
 
+/// How firmly to end a process tree.
+#[derive(Clone, Copy)]
+pub(crate) enum Signal {
+    /// Give it the chance to shut down.
+    Ask,
+    Kill,
+}
+
+/// Signal a command and everything it started.
+pub(crate) fn kill_tree(pid: u32, signal: Signal) {
+    #[cfg(unix)]
+    {
+        let signal = match signal {
+            Signal::Ask => libc::SIGTERM,
+            Signal::Kill => libc::SIGKILL,
+        };
+        // SAFETY: killpg only sends a signal; the group id is our own child's.
+        unsafe {
+            libc::killpg(pid as libc::pid_t, signal);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut kill = std::process::Command::new("taskkill");
+        kill.args(["/T", "/PID", &pid.to_string()]);
+        if matches!(signal, Signal::Kill) {
+            kill.arg("/F");
+        }
+        let _ = kill.stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+}
+
 /// Kills the command and everything it started, however we leave.
 struct ProcessTree(Option<u32>);
 
 impl Drop for ProcessTree {
     fn drop(&mut self) {
-        let Some(pid) = self.0 else { return };
-        #[cfg(unix)]
-        // SAFETY: killpg only sends a signal; the group id is our own child's.
-        unsafe {
-            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+        if let Some(pid) = self.0 {
+            kill_tree(pid, Signal::Kill);
         }
-        #[cfg(windows)]
-        let _ = std::process::Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
     }
 }
 
-fn shell(command: &str) -> Command {
+/// The platform shell running `command`, in its own process group and without
+/// anything that looks like a secret in its environment.
+pub(crate) fn command_for(command: &str, secrets: &[String]) -> Command {
     #[cfg(windows)]
-    {
+    let mut shell = {
         let mut c = Command::new("powershell");
         c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
         c
-    }
+    };
     #[cfg(not(windows))]
-    {
+    let mut shell = {
         let mut c = Command::new("sh");
         c.args(["-c", command]);
         c.process_group(0);
         c
+    };
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy().into_owned();
+        if name.ends_with("_API_KEY") || secrets.contains(&name) {
+            shell.env_remove(name);
+        }
     }
+    shell
 }
 
 pub struct RunCommand;
@@ -109,11 +141,16 @@ impl Tool for RunCommand {
             name: "run_command".into(),
             description: format!(
                 "Run a {kind} command in the workspace and return its output and exit code. \
-                 Non-interactive. Processes left running are killed when the command ends."
+                 Non-interactive. Processes left running are killed when the command ends, so \
+                 start servers and watchers with `background: true` (without `&`)."
             ),
             schema: json!({"type": "object", "properties": {
                 "command": {"type": "string"},
-                "timeout_secs": {"type": "integer"}
+                "timeout_secs": {"type": "integer"},
+                "background": {
+                    "type": "boolean",
+                    "description": "Keep it running and return after a few seconds. Manage it with the process tool."
+                }
             }, "required": ["command"]}),
         }
     }
@@ -131,6 +168,7 @@ impl Tool for RunCommand {
             .ok_or_else(|| ToolError::Invalid("missing command".into()))?;
         Ok(vec![Action::Command {
             command: command.into(),
+            background: input.get("background").and_then(Value::as_bool) == Some(true),
         }])
     }
 
@@ -139,21 +177,25 @@ impl Tool for RunCommand {
         struct Input {
             command: String,
             timeout_secs: Option<u64>,
+            #[serde(default)]
+            background: bool,
         }
         let i: Input = parse(&input)?;
-        let mut command = shell(&i.command);
+        if i.background {
+            let id = ctx
+                .processes
+                .start(&i.command, ctx.workspace()?.root(), &ctx.secret_envs)
+                .map_err(ToolError::Failed)?;
+            ctx.processes.settle(id, &ctx.cancel).await;
+            return Ok(process::report(&ctx.processes, id));
+        }
+        let mut command = command_for(&i.command, &ctx.secret_envs);
         command
             .current_dir(ctx.workspace()?.root())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        for (name, _) in std::env::vars_os() {
-            let name = name.to_string_lossy().into_owned();
-            if name.ends_with("_API_KEY") || ctx.secret_envs.contains(&name) {
-                command.env_remove(name);
-            }
-        }
         // The configured limit is a ceiling; the model may only lower it.
         let limit = match (ctx.command_timeout.as_secs(), i.timeout_secs) {
             (0, asked) => asked.map(Duration::from_secs),

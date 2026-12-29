@@ -67,6 +67,13 @@ pub(crate) fn system(
         out.push_str(&format!("Git branch: {branch}\n"));
     }
     out.push_str(&format!("Top level: {}\n", top_level(workspace.root())));
+    for p in ctx.processes.running() {
+        let url = p.url.map_or(String::new(), |u| format!(" at {u}"));
+        out.push_str(&format!(
+            "Background process {} is running{url}: {}\n",
+            p.id, p.command
+        ));
+    }
     for name in ["NIRMAAN.md", "AGENTS.md", "CLAUDE.md"] {
         // Resolve first so a link cannot pull in a file from elsewhere.
         let Ok(path) = workspace.resolve(name) else {

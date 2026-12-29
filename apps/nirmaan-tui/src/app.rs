@@ -11,7 +11,7 @@ use nirmaan_core::{Approval, Event, Interactor, Outcome, Question, StepStatus};
 use nirmaan_permissions::Workspace;
 use nirmaan_providers::{connect, ModelInfo};
 use nirmaan_store::{SessionInfo, Store};
-use nirmaan_tools::{CancellationToken, SessionState, ToolContext};
+use nirmaan_tools::{CancellationToken, Processes, SessionState, ToolContext};
 use ratatui::crossterm::event::{
     Event as Term, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
@@ -38,6 +38,8 @@ pub enum Request {
     Approve(String, oneshot::Sender<Approval>),
     Ask(Question, oneshot::Sender<Option<Vec<String>>>),
     Models(String, Result<Vec<ModelInfo>, String>),
+    /// Something that finished in the background to tell the user.
+    Notice(String),
 }
 
 struct Bridge(UnboundedSender<Request>);
@@ -143,6 +145,8 @@ pub struct App {
     pub running: Option<Running>,
     /// Approvals and file records for the open session.
     state: Arc<SessionState>,
+    /// Background processes, which belong to no one session.
+    pub processes: Arc<Processes>,
     /// Estimated tokens in the context and the budget they count against.
     pub usage: Option<(usize, usize)>,
     /// Set while a new dialog is still ignoring typing: when it last saw some.
@@ -188,6 +192,7 @@ impl App {
             follow_ups: FollowUps::default(),
             running: None,
             state: Arc::default(),
+            processes: Arc::default(),
             usage: None,
             guard: None,
             silent: 0,
@@ -373,6 +378,7 @@ impl App {
             command_timeout: Duration::from_secs(self.config.limits.command_timeout_secs),
             secret_envs: self.config.secret_envs(),
             session: self.state.clone(),
+            processes: self.processes.clone(),
             scratch: None,
         }
     }
@@ -473,6 +479,14 @@ impl App {
 
     pub fn on_tick(&mut self) {
         self.tick += 1;
+        for p in self.processes.ended_for_user() {
+            self.notice(format!(
+                "Background process {} {}: {}  (/processes shows its output)",
+                p.id,
+                p.state.describe(),
+                p.command
+            ));
+        }
         // A crashed task sends no final event; do not wait for it forever.
         let dead = self
             .running
@@ -728,6 +742,7 @@ impl App {
                 self.overlays
                     .push(Overlay::Approval(action, Some(reply), 0));
             }
+            Request::Notice(text) => self.notice(text),
             Request::Ask(question, reply) => {
                 self.guard = Some(Instant::now());
                 self.overlays

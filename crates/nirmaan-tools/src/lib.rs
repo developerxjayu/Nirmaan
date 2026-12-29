@@ -4,6 +4,7 @@
 //! the same permission checks.
 
 mod fs;
+pub mod process;
 mod session;
 mod shell;
 mod user;
@@ -17,6 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use nirmaan_core::{Approval, Interactor, Mode, PlanStep, Profile, Question, ToolSpec};
 use nirmaan_permissions::{Action, Decision, Policy, Resolved, Workspace};
+pub use process::Processes;
 use serde_json::Value;
 pub use session::{Files, SessionState};
 pub use tokio_util::sync::CancellationToken;
@@ -71,6 +73,8 @@ pub struct ToolContext {
     /// Removed from child processes and redacted from output.
     pub secret_envs: Vec<String>,
     pub session: Arc<SessionState>,
+    /// Background processes, which outlive any one task.
+    pub processes: Arc<Processes>,
     /// Where this session's long outputs are saved. Readable without asking.
     pub scratch: Option<PathBuf>,
 }
@@ -186,6 +190,7 @@ impl Registry {
         registry.add(fs::EditFile);
         registry.add(fs::DeleteFile);
         registry.add(shell::RunCommand);
+        registry.add(process::ProcessTool);
         registry.add(user::AskUser);
         registry.add(user::UpdatePlan);
         registry

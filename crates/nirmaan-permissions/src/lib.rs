@@ -12,11 +12,26 @@ pub use workspace::{Resolved, Workspace};
 
 #[derive(Debug, Clone)]
 pub enum Action {
-    Read { path: PathBuf, inside: bool },
-    Write { path: PathBuf, inside: bool },
-    Delete { path: PathBuf, inside: bool },
-    Command { command: String },
-    Memory { note: String },
+    Read {
+        path: PathBuf,
+        inside: bool,
+    },
+    Write {
+        path: PathBuf,
+        inside: bool,
+    },
+    Delete {
+        path: PathBuf,
+        inside: bool,
+    },
+    /// `background` keeps it running after the task.
+    Command {
+        command: String,
+        background: bool,
+    },
+    Memory {
+        note: String,
+    },
 }
 
 impl Action {
@@ -32,7 +47,14 @@ impl Action {
             Self::Read { path, inside } => format!("Read {}{}", path.display(), at(inside)),
             Self::Write { path, inside } => format!("Write {}{}", path.display(), at(inside)),
             Self::Delete { path, inside } => format!("Delete {}{}", path.display(), at(inside)),
-            Self::Command { command } => format!("Run: {command}"),
+            Self::Command {
+                command,
+                background: false,
+            } => format!("Run: {command}"),
+            Self::Command {
+                command,
+                background: true,
+            } => format!("Run in the background: {command}"),
             Self::Memory { note } => format!("Save project note: {note}"),
         }
     }
@@ -74,7 +96,7 @@ impl Policy {
         if read_only && !matches!(action, Action::Read { .. }) {
             return Deny(format!("{} mode is read-only", self.mode.label()));
         }
-        if let Action::Command { command } = action {
+        if let Action::Command { command, .. } = action {
             if is_catastrophic(command) {
                 return Deny("this command could destroy the system".into());
             }
@@ -92,7 +114,13 @@ impl Policy {
             (Profile::Balanced, Action::Write { path, inside }) => {
                 *inside && !is_sensitive(path) && !is_protected(path)
             }
-            (Profile::Balanced, Action::Command { command }) => is_read_only_command(command),
+            (
+                Profile::Balanced,
+                Action::Command {
+                    command,
+                    background,
+                },
+            ) => !background && is_read_only_command(command),
             (Profile::Balanced, Action::Memory { .. }) => true,
             (Profile::Balanced, Action::Delete { .. }) => false,
         };
@@ -240,7 +268,10 @@ mod tests {
     }
 
     fn command(c: &str) -> Action {
-        Action::Command { command: c.into() }
+        Action::Command {
+            command: c.into(),
+            background: false,
+        }
     }
 
     #[test]

@@ -6,6 +6,8 @@ use nirmaan_core::config::{ModelConfig, ProviderConfig, ProviderKind, ThinkingSt
 use nirmaan_core::{Approval, Mode, Profile, Question};
 use nirmaan_permissions::Workspace;
 use nirmaan_providers::{connect, ModelInfo};
+use nirmaan_tools::process::{self, State};
+use nirmaan_tools::CancellationToken;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use tokio::sync::oneshot;
 
@@ -24,6 +26,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/context", "Show where the context window goes"),
     ("/compact", "Summarise older turns now; add what to keep"),
     ("/subagents", "See what subagents did and their limits"),
+    ("/processes", "Background processes: output, stop, restart"),
     ("/agent-config", "Limits, timeouts and animation"),
     ("/queue", "Remove queued follow-up messages"),
     ("/export", "Save this session as Markdown"),
@@ -65,6 +68,10 @@ pub enum Act {
     Verify,
     Motion,
     Delegation,
+    Process(u32),
+    ProcessOutput(u32),
+    ProcessStop(u32),
+    ProcessRestart(u32),
 }
 
 pub struct Menu {
@@ -346,6 +353,28 @@ pub fn run(app: &mut App, line: &str) {
         "/sessions" => return app.open_sidebar(),
         "/context" => return app.show_context(),
         "/subagents" => return app.show_subagents(),
+        "/processes" => {
+            let list = app.processes.list();
+            if list.is_empty() {
+                return app.notice(
+                    "No background processes. Ask Nirmaan to start a server or watcher and it \
+                     will be listed here.",
+                );
+            }
+            Menu::new(
+                "Background processes",
+                list.iter()
+                    .map(|p| {
+                        let url = p.url.as_ref().map_or(String::new(), |u| format!(" · {u}"));
+                        (
+                            p.command.clone(),
+                            format!("process {} · {}{url}", p.id, p.state.describe()),
+                            Act::Process(p.id),
+                        )
+                    })
+                    .collect(),
+            )
+        }
         "/compact" => {
             let focus = line[name.len()..].trim().to_string();
             return app.compact(focus);
@@ -688,6 +717,65 @@ fn choose(app: &mut App, act: Act) {
             app.config.reduced_motion = !app.config.reduced_motion;
             app.save_config();
             show_config(app, MOTION_ROW);
+        }
+        Act::Process(id) => {
+            let Some(info) = app.processes.info(id) else {
+                return;
+            };
+            let running = info.state == State::Running;
+            let mut items = vec![(
+                "View output".to_string(),
+                String::new(),
+                Act::ProcessOutput(id),
+            )];
+            if running {
+                items.push(("Stop".into(), String::new(), Act::ProcessStop(id)));
+            }
+            let again = if running { "Restart" } else { "Start again" };
+            items.push((again.into(), String::new(), Act::ProcessRestart(id)));
+            let title = format!("Process {id}: {}", info.command);
+            app.overlays.push(Overlay::Menu(Menu::new(title, items)));
+        }
+        Act::ProcessOutput(id) => {
+            let Some(info) = app.processes.info(id) else {
+                return;
+            };
+            let output = app.processes.output(id, 40).unwrap_or_default();
+            let output = if output.is_empty() {
+                "No output yet.".into()
+            } else {
+                output
+            };
+            app.notice(format!(
+                "{}\nin {}\n{output}",
+                process::summary(&info),
+                info.dir.display()
+            ));
+        }
+        Act::ProcessStop(id) => {
+            let (processes, requests) = (app.processes.clone(), app.requests.clone());
+            tokio::spawn(async move {
+                processes.stop(id).await;
+                if let Some(info) = processes.info(id) {
+                    let _ = requests.send(Request::Notice(process::summary(&info)));
+                }
+            });
+        }
+        Act::ProcessRestart(id) => {
+            let (processes, requests) = (app.processes.clone(), app.requests.clone());
+            let secrets = app.config.secret_envs();
+            tokio::spawn(async move {
+                let said = match processes.restart(id, &secrets).await {
+                    Ok(()) => {
+                        processes.settle(id, &CancellationToken::new()).await;
+                        processes
+                            .info(id)
+                            .map_or_else(String::new, |info| process::summary(&info))
+                    }
+                    Err(error) => error,
+                };
+                let _ = requests.send(Request::Notice(said));
+            });
         }
         Act::Delegation => {
             app.config.limits.delegation = !app.config.limits.delegation;

@@ -379,3 +379,48 @@ fn typing_a_sentence_into_a_permission_prompt_grants_nothing() {
     press(&mut app, KeyCode::Char('y'));
     assert_eq!(answer.try_recv().unwrap(), nirmaan_core::Approval::Once);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn background_processes_are_listed_and_can_be_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    let command = if cfg!(windows) {
+        "echo ready; Start-Sleep 30"
+    } else {
+        "echo ready; sleep 30"
+    };
+    let type_command = |app: &mut App, text: &str| {
+        for c in text.chars() {
+            press(app, KeyCode::Char(c));
+        }
+        press(app, KeyCode::Enter);
+    };
+    type_command(&mut app, "/processes");
+    find(&screen(&mut app, 80, 30), "No background processes.");
+
+    let id = app.processes.start(command, dir.path(), &[]).unwrap();
+    app.processes
+        .settle(id, &nirmaan_tools::CancellationToken::new())
+        .await;
+    find(&screen(&mut app, 80, 30), "Processes: 1");
+    type_command(&mut app, "/processes");
+    find(&screen(&mut app, 80, 30), "process 1 · running");
+    press(&mut app, KeyCode::Enter);
+    let lines = screen(&mut app, 80, 30);
+    find(&lines, "View output");
+    find(&lines, "Restart");
+    press(&mut app, KeyCode::Enter);
+    find(&screen(&mut app, 80, 30), "ready");
+
+    type_command(&mut app, "/processes");
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    for _ in 0..200 {
+        if app.processes.running().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(app.processes.running().is_empty(), "stop did not stop it");
+}

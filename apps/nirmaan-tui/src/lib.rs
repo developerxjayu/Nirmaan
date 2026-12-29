@@ -50,6 +50,8 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
     });
 
     let mut tick = tokio::time::interval(Duration::from_millis(100));
+    // Closing the terminal must not leave background processes running.
+    let mut hangup = std::pin::pin!(terminated());
     let result = loop {
         if let Err(error) = terminal.draw(|frame| view::draw(frame, &mut app)) {
             break Err(error.into());
@@ -67,12 +69,35 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
             }
             Some(request) = requests.recv() => app.on_request(request),
             _ = tick.tick() => app.on_tick(),
+            _ = &mut hangup => break Ok(()),
         }
         if app.quit {
             break Ok(());
         }
     };
     app.shutdown().await;
+    let stopped = app.processes.kill_all();
     restore();
+    if stopped > 0 {
+        println!("Stopped {stopped} background process(es).");
+    }
     result
+}
+
+/// Resolves when the system asks Nirmaan to end.
+async fn terminated() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let (Ok(mut term), Ok(mut hup)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+        ) {
+            tokio::select! {
+                _ = term.recv() => return,
+                _ = hup.recv() => return,
+            }
+        }
+    }
+    std::future::pending::<()>().await;
 }

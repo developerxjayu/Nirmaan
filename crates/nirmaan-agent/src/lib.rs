@@ -320,6 +320,31 @@ impl Engine {
         Ok(())
     }
 
+    /// Background processes that ended by themselves since the agent last heard.
+    fn process_news(&self, run: &Run) -> Vec<Block> {
+        if run.agent.is_some() {
+            return Vec::new();
+        }
+        let ended = run.ctx.processes.ended_for_agent();
+        ended
+            .into_iter()
+            .map(|p| {
+                let news = format!(
+                    "Background process {} (`{}`) {}.",
+                    p.id,
+                    p.command,
+                    p.state.describe()
+                );
+                self.status(run, &news);
+                Block::Text {
+                    text: format!(
+                        "{HARNESS} {news} Read its output with the process tool if it matters."
+                    ),
+                }
+            })
+            .collect()
+    }
+
     fn take_follow_ups(&self, run: &Run) -> Vec<Block> {
         let queued: Vec<String> = run.follow_ups.lock().expect("queue").drain(..).collect();
         queued
@@ -347,7 +372,9 @@ impl Engine {
                 prompt: prompt.into(),
             },
         );
-        self.record(run, &mut context, Message::user(prompt))?;
+        let mut opening = Message::user(prompt);
+        opening.blocks.extend(self.process_news(run));
+        self.record(run, &mut context, opening)?;
 
         let system = self.system(run);
         let tools = self.specs(run);
@@ -494,6 +521,7 @@ impl Engine {
             let (mut results, stalled) = self.run_calls(run, calls, progress).await;
             // After an interrupt they stay queued for the user to decide.
             if !ctx.cancel.is_cancelled() {
+                results.extend(self.process_news(run));
                 results.extend(self.take_follow_ups(run));
             }
             let message = Message {
@@ -673,7 +701,8 @@ impl Engine {
             self.emit(run, Event::PlanUpdated { steps });
         }
         if let Some(command) = input["command"].as_str() {
-            if name == "run_command" && !only_looks(command) {
+            // Starting something in the background checks nothing.
+            if name == "run_command" && input["background"] != true && !only_looks(command) {
                 progress.evidence.checks.push((command.into(), !failed));
             }
         }

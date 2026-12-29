@@ -24,6 +24,7 @@ impl Interactor for Answers {
 fn context(dir: &std::path::Path, mode: Mode, answer: Approval) -> (ToolContext, Arc<Answers>) {
     let user = Arc::new(Answers(answer, AtomicUsize::new(0)));
     let ctx = ToolContext {
+        processes: Default::default(),
         workspace: Some(Workspace::open(dir).unwrap()),
         mode,
         profile: Profile::Balanced,

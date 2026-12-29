@@ -420,6 +420,10 @@ fn status(app: &App, total: usize) -> Vec<Line<'static>> {
     if queued > 0 {
         parts.push(format!("{queued} queued"));
     }
+    let background = app.processes.running().len();
+    if background > 0 {
+        parts.push(format!("Processes: {background}"));
+    }
     // Beside the model, as it is that model's window.
     match app.usage {
         Some((tokens, window)) if window > 0 => {

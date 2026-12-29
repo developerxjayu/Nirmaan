@@ -12,7 +12,7 @@ use nirmaan_core::{Approval, Event, Interactor, Mode, Outcome, Profile, Question
 use nirmaan_permissions::Workspace;
 use nirmaan_providers::connect;
 use nirmaan_store::Store;
-use nirmaan_tools::{CancellationToken, ToolContext};
+use nirmaan_tools::{CancellationToken, Processes, ToolContext};
 
 /// A terminal coding agent.
 #[derive(Parser)]
@@ -199,10 +199,10 @@ async fn headless(
     let cancel = CancellationToken::new();
     let interrupt = cancel.clone();
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            interrupt.cancel();
-        }
+        stop_signal().await;
+        interrupt.cancel();
     });
+    let processes: Arc<Processes> = Arc::default();
     let (roles, problems) = role_models(&config);
     for problem in problems {
         eprintln!("! {}", printable(&problem));
@@ -228,6 +228,7 @@ async fn headless(
             command_timeout: Duration::from_secs(config.limits.command_timeout_secs),
             secret_envs: config.secret_envs(),
             session: Arc::default(),
+            processes: processes.clone(),
             scratch: None,
         },
         follow_ups: FollowUps::default(),
@@ -263,5 +264,34 @@ async fn headless(
             _ => {}
         }
     }
-    Ok(running.await?)
+    let outcome = running.await;
+    // A one-off run has nowhere to manage them from afterwards.
+    let stopped = processes.kill_all();
+    if stopped > 0 {
+        eprintln!(
+            "Stopped {stopped} background process(es) started by this run. To keep a server \
+             running, start it from the interactive `nirmaan`."
+        );
+    }
+    Ok(outcome?)
+}
+
+/// Resolves on Ctrl+C or when the system asks Nirmaan to end.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let (Ok(mut term), Ok(mut hup)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+        ) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+                _ = hup.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }

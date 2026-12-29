@@ -508,3 +508,63 @@ async fn unusable_calls_say_how_to_fix_them() {
     assert!(outputs[0].contains("Available: ") && outputs[0].contains("read_file"));
     assert!(outputs[1].contains("not valid JSON"));
 }
+
+#[tokio::test]
+async fn a_background_server_verifies_nothing_and_a_crash_reaches_the_agent() {
+    let mut setup = Setup::new();
+    setup.limits.verify_changes = false;
+    let (crash, wait) = if cfg!(windows) {
+        ("Start-Sleep 4; exit 3", "Start-Sleep 2")
+    } else {
+        ("sleep 4; exit 3", "sleep 2")
+    };
+    let run = setup
+        .run(
+            "serve it",
+            script(vec![
+                Ok(call(
+                    "w",
+                    "write_file",
+                    json!({"path": "a", "content": "x"}),
+                )),
+                Ok(call(
+                    "s",
+                    "run_command",
+                    json!({"command": crash, "background": true}),
+                )),
+                Ok(call("c", "run_command", json!({"command": wait}))),
+            ]),
+        )
+        .await;
+    let history = sent(&run.script.seen.lock().unwrap().last().unwrap().1);
+    assert!(
+        history.contains("[Nirmaan] Background process 1") && history.contains("code 3"),
+        "{history}"
+    );
+    // `sleep` ran after the change, but starting the server is not a check.
+    assert!(
+        !run.summary().contains("exit 3` exited"),
+        "{}",
+        run.summary()
+    );
+}
+
+#[tokio::test]
+async fn a_new_task_knows_what_is_still_running() {
+    let setup = Setup::new();
+    let forever = json!({"command": SLEEPS, "background": true});
+    let first = setup
+        .run(
+            "start it",
+            script(vec![Ok(call("s", "run_command", forever))]),
+        )
+        .await;
+    assert_eq!(first.outcome, Outcome::Completed, "{}", first.summary());
+    let second = setup.run("what is running?", script(vec![])).await;
+    let system = second.script.seen.lock().unwrap()[0].0.clone();
+    assert!(
+        system.contains("Background process 1 is running"),
+        "{system}"
+    );
+    setup.processes.kill_all();
+}
