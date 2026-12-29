@@ -26,7 +26,7 @@ use crate::{parse, Tool, ToolContext, ToolError, ToolOutput};
 /// Output kept per process; older output is dropped.
 const KEEP: usize = 256 * 1024;
 /// How long a new process is watched, so an immediate failure is reported.
-const SETTLE: Duration = Duration::from_secs(3);
+const SETTLE: Duration = Duration::from_secs(if cfg!(windows) { 6 } else { 3 });
 /// How long a process has to end after being asked to before it is killed.
 const GRACE: Duration = Duration::from_secs(3);
 const DEFAULT_LINES: usize = 60;

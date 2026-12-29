@@ -19,7 +19,8 @@ jobs:
           components: clippy, rustfmt
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      # Show every failure, not only the first test binary that has one.
+      - run: cargo test --workspace --no-fail-fast
 
   # Compile check only: nothing is run on an Android device here.
   android:

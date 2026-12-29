@@ -57,6 +57,17 @@ fn start(command: &str) -> Value {
     json!({"command": command, "background": true})
 }
 
+/// Wait for something a shell does in its own time.
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..600 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("waited too long for {what}");
+}
+
 #[tokio::test]
 async fn a_server_keeps_running_can_be_read_restarted_and_stopped() {
     let dir = tempfile::tempdir().unwrap();
@@ -66,9 +77,13 @@ async fn a_server_keeps_running_can_be_read_restarted_and_stopped() {
     let (started, failed) = run(&registry, &ctx, "run_command", start(SERVER)).await;
     assert!(!failed, "{started}");
     assert!(started.contains("#1 running"), "{started}");
-    assert!(
-        started.contains("printed the address http://localhost:4321/"),
-        "{started}"
+    until("the server's address", || {
+        ctx.processes.info(1).unwrap().url.is_some()
+    })
+    .await;
+    assert_eq!(
+        ctx.processes.info(1).unwrap().url.as_deref(),
+        Some("http://localhost:4321/")
     );
     assert_eq!(ctx.processes.running().len(), 1);
 
@@ -132,12 +147,7 @@ async fn a_later_crash_is_news_exactly_once() {
     };
     let id = processes.start(command, dir.path(), &[]).unwrap();
     assert!(processes.ended_for_agent().is_empty());
-    for _ in 0..200 {
-        if processes.running().is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    until("the crash", || processes.running().is_empty()).await;
     let news = processes.ended_for_agent();
     assert_eq!(news.len(), 1);
     assert_eq!((news[0].id, news[0].state), (id, State::Exited(Some(3))));
@@ -167,8 +177,10 @@ async fn secrets_are_not_handed_to_background_processes() {
     } else {
         "echo \"value=[$NIRMAAN_TEST_SECRET]\""
     };
-    let (report, _) = run(&registry, &ctx, "run_command", start(command)).await;
-    assert!(report.contains("value=[]"), "{report}");
+    run(&registry, &ctx, "run_command", start(command)).await;
+    until("the command to finish", || ctx.processes.running().is_empty()).await;
+    let output = ctx.processes.output(1, 5).unwrap();
+    assert!(output.contains("value=[]"), "{output}");
 }
 
 /// Whether the process exists and is not just waiting to be collected.

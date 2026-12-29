@@ -513,10 +513,18 @@ async fn unusable_calls_say_how_to_fix_them() {
 async fn a_background_server_verifies_nothing_and_a_crash_reaches_the_agent() {
     let mut setup = Setup::new();
     setup.limits.verify_changes = false;
+    // The second command waits for the first to reach its end, so a slow
+    // shell start cannot change the order of events.
     let (crash, wait) = if cfg!(windows) {
-        ("Start-Sleep 4; exit 3", "Start-Sleep 2")
+        (
+            "Start-Sleep 4; New-Item done | Out-Null; exit 3",
+            "while (-not (Test-Path done)) { Start-Sleep -Milliseconds 200 }; Start-Sleep 3",
+        )
     } else {
-        ("sleep 4; exit 3", "sleep 2")
+        (
+            "sleep 4; touch done; exit 3",
+            "while [ ! -f done ]; do sleep 0.2; done; sleep 1",
+        )
     };
     let run = setup
         .run(
