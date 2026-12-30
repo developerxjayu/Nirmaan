@@ -3,6 +3,8 @@
 pub mod config;
 mod event;
 mod message;
+pub mod net;
+pub mod secrets;
 
 pub use event::*;
 pub use message::*;

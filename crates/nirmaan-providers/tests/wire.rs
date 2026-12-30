@@ -3,6 +3,7 @@
 use std::sync::Mutex;
 
 use nirmaan_core::config::{ModelConfig, ProviderConfig, ProviderKind, ThinkingStyle};
+use nirmaan_core::secrets::Secrets;
 use nirmaan_core::{Block, Message, ToolSpec};
 use nirmaan_providers::{connect, ProviderError, Request, Response, StopReason};
 use serde_json::{json, Value};
@@ -64,7 +65,8 @@ async fn ask(kind: ProviderKind, url: String) -> (Result<Response, ProviderError
         description: "read".into(),
         schema: json!({"type": "object"}),
     }];
-    let result = connect(&provider, &model)
+    let secrets = Secrets::in_file(std::path::PathBuf::new());
+    let result = connect(&provider, &model, &secrets)
         .unwrap()
         .complete(
             Request {

@@ -162,3 +162,13 @@ pub trait Interactor: Send + Sync {
     /// `None` means no answer is available.
     async fn ask(&self, question: Question) -> Option<Vec<String>>;
 }
+
+/// Where a web address leads, which decides what permission reading it needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    Public,
+    /// This machine, such as a development server.
+    Local,
+    /// Another device on a private network.
+    Private,
+}

@@ -433,3 +433,57 @@ async fn a_bad_delegation_says_what_is_wrong() {
     assert!(result_of(&run.events, "r").contains("explore, review or worker"));
     assert!(result_of(&run.events, "t").contains("`task` is empty"));
 }
+
+/// Research is a natural thing to delegate: page text stays with the subagent.
+#[tokio::test]
+async fn an_explore_subagent_can_read_the_web() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/page", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for mut socket in listener.incoming().flatten() {
+            let _ = socket.read(&mut [0; 4096]);
+            let body = "PAGE-TEXT-ONLY-THE-SUBAGENT-NEEDS";
+            let _ = write!(
+                socket,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let mut setup = Setup::new();
+    let secrets = nirmaan_core::secrets::Secrets::in_file(setup.root().join("state/keys.toml"));
+    let mut config = nirmaan_core::config::WebConfig::default();
+    // A server of the user's own, so search is set up without any key.
+    config.firecrawl.base_url = Some("http://127.0.0.1:1".into());
+    setup.web = Arc::new(nirmaan_tools::Web::new(config, Arc::new(secrets)));
+    let run = setup
+        .run(
+            "look it up",
+            script(vec![
+                Ok(delegate("d", "explore", "Read the page")),
+                Ok(call("f", "web_fetch", json!({"url": url}))),
+                Ok(say("REPORT: the page says hello")),
+                Ok(say("Done.")),
+            ]),
+        )
+        .await;
+    assert_eq!(run.outcome, Outcome::Completed, "{}", run.summary());
+    let seen = run.script.seen.lock().unwrap();
+    let offered = run.script.offered.lock().unwrap();
+    assert!(seen[1].0.contains("check with web_search and web_fetch"));
+    let tools = names(&offered[1]);
+    assert!(
+        tools.contains(&"web_fetch") && tools.contains(&"web_search"),
+        "{tools:?}"
+    );
+    assert!(sent(&seen[2].1).contains("PAGE-TEXT-ONLY-THE-SUBAGENT-NEEDS"));
+    assert!(!sent(&seen[3].1).contains("PAGE-TEXT-ONLY-THE-SUBAGENT-NEEDS"));
+    // The question says which agent is asking.
+    let asked = setup.user.0.lock().unwrap();
+    assert!(
+        asked[0].starts_with("[explore subagent] Fetch http://127.0.0.1"),
+        "{asked:?}"
+    );
+}

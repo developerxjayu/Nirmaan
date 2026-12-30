@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use nirmaan_core::config::{ModelConfig, ProviderConfig, ProviderKind, ThinkingStyle};
+use nirmaan_core::config::{ModelConfig, ProviderConfig, ProviderKind, Service, ThinkingStyle};
 use nirmaan_core::{Approval, Mode, Profile, Question};
 use nirmaan_permissions::Workspace;
 use nirmaan_providers::{connect, ModelInfo};
@@ -12,6 +12,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use tokio::sync::oneshot;
 
 use crate::app::{App, Request};
+use crate::web::{self, KeyTarget};
 
 pub const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Show commands and keys"),
@@ -28,6 +29,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/subagents", "See what subagents did and their limits"),
     ("/processes", "Background processes: output, stop, restart"),
     ("/agent-config", "Limits, timeouts and animation"),
+    (
+        "/web-search",
+        "Web search and page reading: keys, services, tests",
+    ),
     ("/queue", "Remove queued follow-up messages"),
     ("/export", "Save this session as Markdown"),
     ("/clear", "Clear this session's history"),
@@ -72,6 +77,31 @@ pub enum Act {
     ProcessOutput(u32),
     ProcessStop(u32),
     ProcessRestart(u32),
+    WebToggle,
+    WebSearchChoice,
+    WebFetchMethod,
+    WebResults,
+    WebService(Service),
+    WebEnable(Service),
+    WebUrl(Service),
+    WebEnv(Service),
+    WebDeep,
+    WebTest(Option<Service>),
+    KeyList,
+    Key(KeyTarget),
+    KeyEdit(KeyTarget),
+    KeyRemove(KeyTarget),
+    ConfirmKeyRemove(KeyTarget),
+}
+
+/// A menu that shows settings, rebuilt from them after a change.
+#[derive(Clone)]
+pub enum Page {
+    Config,
+    Web,
+    Service(Service),
+    Keys,
+    Key(KeyTarget),
 }
 
 pub struct Menu {
@@ -79,6 +109,7 @@ pub struct Menu {
     pub items: Vec<(String, String, Act)>,
     pub selected: usize,
     pub filter: String,
+    page: Option<Page>,
 }
 
 impl Menu {
@@ -88,6 +119,18 @@ impl Menu {
             items,
             selected: 0,
             filter: String::new(),
+            page: None,
+        }
+    }
+
+    pub(crate) fn page(
+        title: impl Into<String>,
+        items: Vec<(String, String, Act)>,
+        page: Page,
+    ) -> Self {
+        Self {
+            page: Some(page),
+            ..Self::new(title, items)
         }
     }
 
@@ -122,12 +165,25 @@ pub enum Field {
     ProviderName,
     ProviderUrl(ProviderConfig),
     ProviderEnv(ProviderConfig),
+    ApiKey(KeyTarget),
+    /// The key asked for while adding a provider; its models come next.
+    NewProviderKey(String, KeyTarget),
+    WebResults,
+    WebUrl(Service),
+    WebEnv(Service),
 }
 
 pub struct Prompt {
     pub title: String,
     pub value: String,
     field: Field,
+}
+
+impl Prompt {
+    /// Whether what is typed must not appear on screen.
+    pub fn secret(&self) -> bool {
+        matches!(self.field, Field::ApiKey(_) | Field::NewProviderKey(..))
+    }
 }
 
 pub struct Ask {
@@ -163,7 +219,7 @@ pub enum Overlay {
     Question(Ask),
 }
 
-fn prompt(title: impl Into<String>, value: impl Into<String>, field: Field) -> Overlay {
+pub(crate) fn prompt(title: impl Into<String>, value: impl Into<String>, field: Field) -> Overlay {
     Overlay::Prompt(Prompt {
         title: title.into(),
         value: value.into(),
@@ -199,10 +255,6 @@ const LIMITS: [&str; 8] = [
     "Subagents at once",
     "Subagent max steps",
 ];
-/// Rows after the numeric limits.
-const VERIFY_ROW: usize = LIMITS.len();
-const MOTION_ROW: usize = LIMITS.len() + 1;
-const DELEGATION_ROW: usize = LIMITS.len() + 2;
 
 fn limit(app: &mut App, index: usize, set: Option<u64>) -> u64 {
     let l = &mut app.config.limits;
@@ -255,17 +307,34 @@ fn config_menu(app: &mut App) -> Menu {
         on(app.config.limits.delegation).into(),
         Act::Delegation,
     ));
-    Menu::new("Agent configuration", items)
+    Menu::page("Agent configuration", items, Page::Config)
 }
 
-/// Menus show values, so build this one afresh after a change.
-fn show_config(app: &mut App, selected: usize) {
-    if matches!(app.overlays.last(), Some(Overlay::Menu(_))) {
-        app.overlays.pop();
+fn build(app: &mut App, page: &Page) -> Menu {
+    match page {
+        Page::Config => config_menu(app),
+        Page::Web => web::web_menu(app),
+        Page::Service(service) => web::service_menu(app, *service),
+        Page::Keys => web::keys_menu(app),
+        Page::Key(target) => web::key_menu(app, target),
     }
-    let mut menu = config_menu(app);
-    menu.selected = selected;
-    app.overlays.push(Overlay::Menu(menu));
+}
+
+/// Menus show values, so build the open ones afresh after a change.
+pub(crate) fn refresh(app: &mut App) {
+    for i in 0..app.overlays.len() {
+        let Overlay::Menu(old) = &app.overlays[i] else {
+            continue;
+        };
+        let Some(page) = old.page.clone() else {
+            continue;
+        };
+        let (selected, filter) = (old.selected, old.filter.clone());
+        let mut menu = build(app, &page);
+        menu.filter = filter;
+        menu.selected = selected.min(menu.visible().len().saturating_sub(1));
+        app.overlays[i] = Overlay::Menu(menu);
+    }
 }
 
 fn model_menu(app: &App) -> Menu {
@@ -295,6 +364,11 @@ fn model_menu(app: &App) -> Menu {
         "Add a provider…".into(),
         "Any supported or OpenAI-compatible API".into(),
         Act::AddProvider,
+    ));
+    items.push((
+        "API keys…".into(),
+        "Save, replace or remove provider keys".into(),
+        Act::KeyList,
     ));
     Menu::new("Select model", items)
 }
@@ -425,6 +499,7 @@ pub fn run(app: &mut App, line: &str) {
             )
         }
         "/agent-config" => config_menu(app),
+        "/web-search" => web::web_menu(app),
         "/queue" => {
             let queued: Vec<String> = app
                 .follow_ups
@@ -492,12 +567,29 @@ fn doctor(app: &mut App) {
                 .to_string()),
     );
     for p in &app.config.providers {
-        let key = match &p.api_key_env {
-            Some(env) if std::env::var_os(env).is_some() => format!("{env} is set"),
-            Some(env) => format!("{env} is not set"),
-            None => "no key needed".into(),
+        let target = KeyTarget::provider(p);
+        let known = app.secrets.source(target.env.as_deref(), &target.account);
+        let key = match (&p.api_key_env, known) {
+            (_, Some(_)) => web::key_status(app, &target),
+            (Some(env), None) => format!("no API key ({env} is not set)"),
+            (None, None) => "no key needed".into(),
         };
         text.push_str(&format!("{}: {key}\n", p.name));
+    }
+    let service = app.web();
+    if service.enabled() {
+        let search: Vec<&str> = service.searchers().iter().map(|s| s.name()).collect();
+        let search = if search.is_empty() {
+            "not set up (/web-search)".into()
+        } else {
+            search.join(", then ")
+        };
+        text.push_str(&format!(
+            "Web search: {search}\nPage reading: {}\n",
+            app.config.web.fetch.label()
+        ));
+    } else {
+        text.push_str("Web tools: off\n");
     }
     app.notice(text);
 }
@@ -590,7 +682,7 @@ fn choose(app: &mut App, act: Act) {
                 level: None,
                 context_window: None,
             };
-            let connected = connect(config, &placeholder);
+            let connected = connect(config, &placeholder, &app.secrets);
             let requests = app.requests.clone();
             app.notice(format!("Asking {name} for its models…"));
             tokio::spawn(async move {
@@ -711,12 +803,12 @@ fn choose(app: &mut App, act: Act) {
         Act::Verify => {
             app.config.limits.verify_changes = !app.config.limits.verify_changes;
             app.save_config();
-            show_config(app, VERIFY_ROW);
+            refresh(app);
         }
         Act::Motion => {
             app.config.reduced_motion = !app.config.reduced_motion;
             app.save_config();
-            show_config(app, MOTION_ROW);
+            refresh(app);
         }
         Act::Process(id) => {
             let Some(info) = app.processes.info(id) else {
@@ -780,7 +872,81 @@ fn choose(app: &mut App, act: Act) {
         Act::Delegation => {
             app.config.limits.delegation = !app.config.limits.delegation;
             app.save_config();
-            show_config(app, DELEGATION_ROW);
+            refresh(app);
+        }
+        Act::WebToggle => {
+            app.config.web.enabled = !app.config.web.enabled;
+            app.save_config();
+            refresh(app);
+        }
+        Act::WebSearchChoice => {
+            app.config.web.search = app.config.web.search.next();
+            app.save_config();
+            refresh(app);
+        }
+        Act::WebFetchMethod => {
+            app.config.web.fetch = app.config.web.fetch.next();
+            app.save_config();
+            refresh(app);
+        }
+        Act::WebResults => {
+            let value = app.config.web.results.to_string();
+            app.overlays.push(prompt(
+                "Results per search (1-20)",
+                value,
+                Field::WebResults,
+            ));
+        }
+        Act::WebService(service) => {
+            let menu = web::service_menu(app, service);
+            app.overlays.push(Overlay::Menu(menu));
+        }
+        Act::WebEnable(service) => {
+            let setting = app.config.web.service_mut(service);
+            setting.enabled = !setting.enabled;
+            app.save_config();
+            refresh(app);
+        }
+        Act::WebDeep => {
+            app.config.web.deep_search = !app.config.web.deep_search;
+            app.save_config();
+            refresh(app);
+        }
+        Act::WebUrl(service) => {
+            let url = app.config.web.url(service).to_string();
+            app.overlays.push(prompt(
+                "Server URL (empty for the default)",
+                url,
+                Field::WebUrl(service),
+            ));
+        }
+        Act::WebEnv(service) => {
+            let env = app.config.web.key_env(service).to_string();
+            app.overlays.push(prompt(
+                "Environment variable holding the API key (empty for the default)",
+                env,
+                Field::WebEnv(service),
+            ));
+        }
+        Act::WebTest(service) => web::test(app, service),
+        Act::KeyList => {
+            let menu = web::keys_menu(app);
+            app.overlays.push(Overlay::Menu(menu));
+        }
+        Act::Key(target) => {
+            let menu = web::key_menu(app, &target);
+            app.overlays.push(Overlay::Menu(menu));
+        }
+        Act::KeyEdit(target) => app.overlays.push(web::key_prompt(target)),
+        Act::KeyRemove(target) => app.overlays.push(Overlay::Menu(Menu::confirm(
+            format!("Remove the saved {} key?", target.name),
+            "Remove",
+            Act::ConfirmKeyRemove(target),
+        ))),
+        Act::ConfirmKeyRemove(target) => {
+            // Close the question and leave the menus beneath it open.
+            app.overlays.pop();
+            web::remove_key(app, &target);
         }
     }
 }
@@ -805,7 +971,7 @@ fn submit_prompt(app: &mut App, field: Field, value: String) {
             Ok(n) => {
                 limit(app, index, Some(n));
                 app.save_config();
-                show_config(app, index);
+                refresh(app);
             }
             Err(_) => app.notice("Enter a whole number."),
         },
@@ -839,10 +1005,54 @@ fn submit_prompt(app: &mut App, field: Field, value: String) {
         Field::ProviderEnv(mut provider) => {
             provider.api_key_env = (!value.is_empty()).then_some(value);
             let name = provider.name.clone();
+            let target = KeyTarget::provider(&provider);
+            let takes_key = provider.kind.default_key_env().is_some()
+                || provider.kind == ProviderKind::OpenaiCompatible;
             app.config.providers.retain(|p| p.name != name);
             app.config.providers.push(provider);
             app.save_config();
+            let missing = app
+                .secrets
+                .source(target.env.as_deref(), &target.account)
+                .is_none();
+            if takes_key && missing {
+                app.overlays.push(prompt(
+                    format!("Paste the {name} API key, or press Enter to skip"),
+                    "",
+                    Field::NewProviderKey(name, target),
+                ));
+            } else {
+                choose(app, Act::ModelSource(name));
+            }
+        }
+        Field::ApiKey(target) => web::save_key(app, &target, &value),
+        Field::NewProviderKey(name, target) => {
+            web::save_key(app, &target, &value);
             choose(app, Act::ModelSource(name));
+        }
+        Field::WebResults => match value.parse::<u8>() {
+            Ok(n @ 1..=20) => {
+                app.config.web.results = n;
+                app.save_config();
+                refresh(app);
+            }
+            _ => app.notice("Enter a number from 1 to 20."),
+        },
+        Field::WebUrl(service) => {
+            let url = value.trim_end_matches('/');
+            if !url.is_empty() && !url.starts_with("https://") && !url.starts_with("http://") {
+                return app.notice("The server URL must start with https:// or http://.");
+            }
+            let changed = url != service.default_base_url() && !url.is_empty();
+            app.config.web.service_mut(service).base_url = changed.then(|| url.to_string());
+            app.save_config();
+            refresh(app);
+        }
+        Field::WebEnv(service) => {
+            let custom = !value.is_empty() && value != service.default_key_env();
+            app.config.web.service_mut(service).api_key_env = custom.then_some(value);
+            app.save_config();
+            refresh(app);
         }
         _ => {}
     }
@@ -880,8 +1090,23 @@ pub fn overlay_key(app: &mut App, key: KeyEvent) {
                                 | Act::ModelSource(_)
                                 | Act::Limit(_)
                                 | Act::Verify
+                                | Act::Motion
                                 | Act::Delegation
                                 | Act::ConfirmUnrestricted
+                                | Act::WebToggle
+                                | Act::WebSearchChoice
+                                | Act::WebFetchMethod
+                                | Act::WebResults
+                                | Act::WebService(_)
+                                | Act::WebEnable(_)
+                                | Act::WebUrl(_)
+                                | Act::WebEnv(_)
+                                | Act::WebDeep
+                                | Act::KeyList
+                                | Act::Key(_)
+                                | Act::KeyEdit(_)
+                                | Act::KeyRemove(_)
+                                | Act::ConfirmKeyRemove(_)
                         );
                         if parent {
                             app.overlays.push(overlay);

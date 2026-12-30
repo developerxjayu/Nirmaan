@@ -4,6 +4,7 @@ mod app;
 mod commands;
 mod text;
 mod view;
+mod web;
 
 #[cfg(test)]
 mod tests;
@@ -100,4 +101,43 @@ async fn terminated() {
         }
     }
     std::future::pending::<()>().await;
+}
+
+/// Read a line from the terminal without showing it. `None` means it was
+/// abandoned with Ctrl+C or Ctrl+D.
+pub fn read_hidden(prompt: &str) -> std::io::Result<Option<String>> {
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+    use ratatui::crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+    use std::io::Write;
+
+    let mut err = std::io::stderr();
+    write!(err, "{prompt}")?;
+    err.flush()?;
+    enable_raw_mode()?;
+    let mut typed = String::new();
+    let outcome = loop {
+        let event = match event::read() {
+            Ok(event) => event,
+            Err(error) => break Err(error),
+        };
+        let Event::Key(key) = event else { continue };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Enter => break Ok(Some(typed.clone())),
+            KeyCode::Esc => break Ok(None),
+            KeyCode::Char('c' | 'd') if control => break Ok(None),
+            KeyCode::Char('u') if control => typed.clear(),
+            KeyCode::Char(c) if !control => typed.push(c),
+            KeyCode::Backspace => {
+                typed.pop();
+            }
+            _ => {}
+        }
+    };
+    disable_raw_mode()?;
+    writeln!(err)?;
+    outcome
 }

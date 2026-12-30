@@ -19,7 +19,7 @@ use nirmaan_providers::{
     ModelInfo, OnText, Provider, ProviderError, Request, Response, StopReason,
 };
 use nirmaan_store::Store;
-use nirmaan_tools::{CancellationToken, Processes, ToolContext};
+use nirmaan_tools::{CancellationToken, Processes, ToolContext, Web};
 use serde_json::Value;
 
 pub type Step = Result<Vec<Block>, ProviderError>;
@@ -137,6 +137,7 @@ pub struct Setup {
     pub roles: HashMap<String, RoleModel>,
     pub user: Arc<Yes>,
     pub processes: Arc<Processes>,
+    pub web: Arc<Web>,
 }
 
 impl Setup {
@@ -155,6 +156,7 @@ impl Setup {
             roles: HashMap::new(),
             user: Arc::default(),
             processes: Arc::default(),
+            web: Arc::default(),
         }
     }
 
@@ -187,6 +189,7 @@ impl Setup {
                     secret_envs: vec![],
                     session: Arc::default(),
                     processes: self.processes.clone(),
+                    web: self.web.clone(),
                     scratch: None,
                 },
                 follow_ups: self.follow_ups.clone(),

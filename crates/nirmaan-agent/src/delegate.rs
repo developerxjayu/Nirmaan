@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use nirmaan_core::config::Config;
+use nirmaan_core::secrets::Secrets;
 use nirmaan_core::{Approval, Event, Interactor, Mode, Outcome, Question, ToolSpec};
 use nirmaan_providers::{connect, Provider};
 use nirmaan_tools::{truncate, ToolContext, MAX_OUTPUT_CHARS};
@@ -30,7 +31,10 @@ pub const ROLES: &[&str] = &["explore", "review", "worker"];
 
 /// Connect the per-role models the config names. A role whose model cannot be
 /// used falls back to the main model, and the reason is returned to be shown.
-pub fn role_models(config: &Config) -> (HashMap<String, RoleModel>, Vec<String>) {
+pub fn role_models(
+    config: &Config,
+    secrets: &Secrets,
+) -> (HashMap<String, RoleModel>, Vec<String>) {
     let mut models = HashMap::new();
     let mut problems = Vec::new();
     for (role, key) in &config.agents {
@@ -43,7 +47,7 @@ pub fn role_models(config: &Config) -> (HashMap<String, RoleModel>, Vec<String>)
         }
         let connected = config.model_named(key).and_then(|(provider, model)| {
             Ok(RoleModel {
-                provider: Arc::from(connect(provider, model)?),
+                provider: Arc::from(connect(provider, model, secrets)?),
                 context_tokens: config.limits_for(model.context_window).context_tokens,
             })
         });
@@ -98,9 +102,10 @@ impl Kind {
     pub(crate) fn brief(self) -> &'static str {
         match self {
             Kind::Explore => {
-                "Your role: explore. Find the answer by reading; you cannot change or run anything. \
-                 Report what you found with file paths and line numbers, quote only the lines that \
-                 matter, and say what you did not look at.\n"
+                "Your role: explore. Find the answer by reading the project, or the web if it is \
+                 about something outside it; you cannot change or run anything. Report what you \
+                 found with file paths and line numbers or page addresses, quote only the lines \
+                 that matter, and say what you did not look at.\n"
             }
             Kind::Review => {
                 "Your role: review. Check the work described for bugs, missed cases and risks; you \
@@ -177,7 +182,7 @@ pub(crate) fn spec(mode: Mode) -> ToolSpec {
     let mut description = String::from(
         "Hand a self-contained job to a subagent with its own context window, and get back its \
          report. Use it for work that would fill your context with detail you will not need again: \
-         exploring unfamiliar code, or reviewing a change with fresh eyes. Do not use it for what \
+         exploring unfamiliar code, researching on the web, or reviewing a change with fresh eyes. Do not use it for what \
          one or two tool calls settle. The subagent sees none of this conversation, so put \
          everything it needs into `task`: the goal, what you already know, where to look and what \
          to report. Several explore or review calls in one reply run at the same time.\n\

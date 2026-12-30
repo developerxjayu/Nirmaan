@@ -50,10 +50,22 @@ pub(crate) fn system(
             });
         }
     }
+    if !ctx.web.searchers().is_empty() {
+        out.push_str(
+            "For facts that may have changed, such as library versions, APIs and new errors, \
+             check with web_search and web_fetch rather than memory, and cite the pages you used.\n",
+        );
+    } else if ctx.web.enabled() {
+        out.push_str(
+            "Web search is not set up (the user can add a key with /web-search); web_fetch still \
+             reads an address you know.\n",
+        );
+    }
     let Some(workspace) = &ctx.workspace else {
         out.push_str(
-            "There is no active workspace: you can chat but cannot read, change or run anything. \
-             Tell the user to start Nirmaan in a project directory or use /workspace if they need that.\n",
+            "There is no active workspace: you cannot read, change or run anything on this \
+             machine. Tell the user to start Nirmaan in a project directory or use /workspace if \
+             they need that.\n",
         );
         return out;
     };

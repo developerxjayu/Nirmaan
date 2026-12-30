@@ -319,7 +319,12 @@ fn overlay_lines(app: &App, overlay: &Overlay, total: usize) -> (Vec<Line<'stati
             )
         }
         Overlay::Prompt(p) => {
-            let body = wrap(&format!("› {}▏", p.value), total)
+            let shown = if p.secret() {
+                "•".repeat(p.value.chars().count())
+            } else {
+                p.value.clone()
+            };
+            let body = wrap(&format!("› {shown}▏"), total)
                 .into_iter()
                 .map(Line::raw)
                 .collect();

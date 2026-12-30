@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use nirmaan_core::config::{ModelConfig, ProviderConfig, ProviderKind};
+use nirmaan_core::secrets::Secrets;
 use nirmaan_core::{Message, ToolSpec};
 
 #[derive(Debug, Clone, Copy)]
@@ -90,8 +91,9 @@ pub trait Provider: Send + Sync {
 pub fn connect(
     provider: &ProviderConfig,
     model: &ModelConfig,
+    secrets: &Secrets,
 ) -> Result<Box<dyn Provider>, ProviderError> {
-    let http = http::Http::new(provider)?;
+    let http = http::Http::new(provider, secrets)?;
     Ok(match provider.kind {
         ProviderKind::Anthropic => Box::new(anthropic::Anthropic::new(http, model.clone())),
         kind => Box::new(openai::OpenAi::new(http, kind, model.clone())),

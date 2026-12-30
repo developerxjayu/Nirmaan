@@ -33,6 +33,7 @@ fn context(dir: &std::path::Path, mode: Mode, answer: Approval) -> (ToolContext,
         command_timeout: Duration::from_secs(30),
         secret_envs: vec![],
         session: Arc::default(),
+        web: Default::default(),
         scratch: None,
     };
     (ctx, user)

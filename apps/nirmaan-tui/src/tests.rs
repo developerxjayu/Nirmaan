@@ -14,6 +14,7 @@ use tokio::sync::oneshot;
 
 use crate::app::Request;
 use crate::{view, App, Options};
+use nirmaan_core::config::Service;
 
 fn app(dir: &std::path::Path) -> App {
     let (store, _) = Store::open(&dir.join("state/n.db")).unwrap();
@@ -21,6 +22,9 @@ fn app(dir: &std::path::Path) -> App {
         Options {
             config: Config::default(),
             config_path: dir.join("state/config.toml"),
+            secrets: Arc::new(nirmaan_core::secrets::Secrets::in_file(
+                dir.join("state/secrets.toml"),
+            )),
             store: Arc::new(store),
             workspace: Some(Workspace::open(dir).unwrap()),
             resume: None,
@@ -423,4 +427,82 @@ async fn background_processes_are_listed_and_can_be_stopped() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert!(app.processes.running().is_empty(), "stop did not stop it");
+}
+
+fn command(app: &mut App, text: &str) {
+    for c in text.chars() {
+        press(app, KeyCode::Char(c));
+    }
+    press(app, KeyCode::Enter);
+}
+
+#[test]
+fn keys_are_added_from_the_menus_without_ever_showing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    // Whatever this machine has in its environment must not count.
+    for service in Service::ALL {
+        app.config.web.service_mut(service).api_key_env = Some("NIRMAAN_TEST_UNSET".into());
+    }
+    for provider in &mut app.config.providers {
+        provider.api_key_env = Some("NIRMAAN_TEST_UNSET".into());
+    }
+
+    command(&mut app, "/web-search");
+    let lines = screen(&mut app, 90, 30);
+    assert!(find(&lines, "Search with").contains("nothing set up yet"));
+    assert!(find(&lines, "Tavily").contains("no API key"));
+    press(&mut app, KeyCode::Char('5'));
+    press(&mut app, KeyCode::Enter);
+    find(&screen(&mut app, 90, 30), "Tavily: no API key");
+    press(&mut app, KeyCode::Enter);
+    app.on_terminal(Term::Paste("tvly-secret-0987654321\n".into()));
+    let lines = screen(&mut app, 90, 30);
+    assert!(!lines.join("\n").contains("tvly-"), "{}", lines.join("\n"));
+    find(&lines, "••••••••••••••••••••••");
+    press(&mut app, KeyCode::Enter);
+
+    // Both the open submenu and the menu under it show the new state.
+    let lines = screen(&mut app, 90, 30);
+    find(&lines, "Tavily: ready · key in private file");
+    find(&lines, "Remove saved key");
+    press(&mut app, KeyCode::Esc);
+    let lines = screen(&mut app, 90, 30);
+    assert!(find(&lines, "Search with").contains("now tavily"));
+    assert!(find(&lines, "5. Tavily").contains("ready · key in private file"));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.overlays.is_empty());
+
+    let shown = screen(&mut app, 90, 30).join("\n");
+    assert!(shown.contains("Saved the Tavily key"), "{shown}");
+    assert!(!shown.contains("tvly-"), "{shown}");
+    app.save_config();
+    let saved = std::fs::read_to_string(dir.path().join("state/config.toml")).unwrap();
+    assert!(!saved.contains("tvly-"), "{saved}");
+
+    // Removing asks first, and Enter alone keeps the key.
+    command(&mut app, "/web-search");
+    press(&mut app, KeyCode::Char('5'));
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    find(&screen(&mut app, 90, 30), "Tavily: no API key");
+    while !app.overlays.is_empty() {
+        press(&mut app, KeyCode::Esc);
+    }
+
+    // Model providers are managed from /model.
+    command(&mut app, "/model");
+    for c in "api keys".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Enter);
+    let lines = screen(&mut app, 90, 30);
+    find(&lines, "API keys");
+    assert!(
+        find(&lines, "anthropic").contains("no API key"),
+        "{lines:?}"
+    );
 }

@@ -7,12 +7,15 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use clap::{Parser, Subcommand};
 use nirmaan_agent::{role_models, tools, Engine, FollowUps, Task};
-use nirmaan_core::config::{config_path, database_path, Config};
+use nirmaan_core::config::{
+    config_path, database_path, Config, ProviderConfig, ProviderKind, Service,
+};
+use nirmaan_core::secrets::{Secrets, Source};
 use nirmaan_core::{Approval, Event, Interactor, Mode, Outcome, Profile, Question};
 use nirmaan_permissions::Workspace;
 use nirmaan_providers::connect;
 use nirmaan_store::Store;
-use nirmaan_tools::{CancellationToken, Processes, ToolContext};
+use nirmaan_tools::{CancellationToken, Processes, ToolContext, Web};
 
 /// A terminal coding agent.
 #[derive(Parser)]
@@ -49,6 +52,109 @@ enum Command {
     },
     /// List saved sessions
     Sessions,
+    /// Save API keys, so they need not be in the environment
+    Keys {
+        #[command(subcommand)]
+        action: Keys,
+    },
+}
+
+#[derive(Subcommand)]
+enum Keys {
+    /// Save a key for a provider (anthropic, openrouter, …) or a web service
+    /// (tavily, brave, firecrawl). The key is read hidden, or from a pipe.
+    Set { name: String },
+    /// Forget a saved key
+    Remove { name: String },
+    /// Show which keys are set, never their values
+    List,
+}
+
+/// The names a key can be saved for, each with its account and variable.
+fn key_holders(config: &Config) -> Vec<(String, String, Option<String>)> {
+    let mut holders: Vec<(String, String, Option<String>)> = config
+        .providers
+        .iter()
+        .map(|p| (p.name.clone(), p.account(), p.api_key_env.clone()))
+        .collect();
+    for &kind in ProviderKind::ALL {
+        let preset = ProviderConfig::preset(kind);
+        let takes_key = preset.api_key_env.is_some();
+        if takes_key && !holders.iter().any(|(name, ..)| *name == preset.name) {
+            holders.push((preset.name.clone(), preset.account(), preset.api_key_env));
+        }
+    }
+    for service in Service::ALL {
+        holders.push((
+            service.name().into(),
+            config.web.account(service),
+            Some(config.web.key_env(service).into()),
+        ));
+    }
+    holders
+}
+
+fn keys(config: &Config, secrets: &Secrets, action: Keys) -> Result<()> {
+    let holders = key_holders(config);
+    let find = |name: &str| {
+        holders
+            .iter()
+            .find(|(known, ..)| known == name)
+            .with_context(|| {
+                let names: Vec<&str> = holders.iter().map(|(n, ..)| n.as_str()).collect();
+                format!(
+                    "no provider or web service is called `{name}`; use one of {}",
+                    names.join(", ")
+                )
+            })
+    };
+    match action {
+        Keys::Set { name } => {
+            let (_, account, env) = find(&name)?;
+            let key = read_key(&name)?;
+            match secrets.save(account, &key)? {
+                Source::Keychain => println!("Saved the {name} key in the system keychain."),
+                _ => println!(
+                    "Saved the {name} key in {} (readable only by you; not encrypted).",
+                    secrets.file().display()
+                ),
+            }
+            if let Some(env) = env {
+                if std::env::var(env).is_ok_and(|v| !v.is_empty()) {
+                    println!("Note: {env} is set and takes priority over the saved key.");
+                }
+            }
+        }
+        Keys::Remove { name } => {
+            let (_, account, _) = find(&name)?;
+            anyhow::ensure!(secrets.saved(account), "no key is saved for {name}");
+            secrets.remove(account)?;
+            println!("Removed the saved {name} key.");
+        }
+        Keys::List => {
+            for (name, account, env) in &holders {
+                let state = match (secrets.source(env.as_deref(), account), env) {
+                    (Some(Source::Env), Some(env)) => format!("from {env}"),
+                    (Some(source), _) => format!("saved in the {}", source.label()),
+                    (None, _) => "not set".into(),
+                };
+                println!("{name:<20} {state}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_key(name: &str) -> Result<String> {
+    let key = if std::io::stdin().is_terminal() {
+        nirmaan_tui::read_hidden(&format!("Paste the {name} API key (hidden), then Enter: "))?
+            .context("cancelled")?
+    } else {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        line
+    };
+    Ok(key.trim().to_string())
 }
 
 /// Asks on the terminal; without one, everything that needs approval is refused.
@@ -125,11 +231,18 @@ async fn main() -> Result<()> {
     if let Some(model) = cli.model {
         config.model = model;
     }
+    let secrets = Arc::new(Secrets::open());
+    // Managing keys needs no session store or project.
+    let command = match cli.command {
+        Some(Command::Keys { action }) => return keys(&config, &secrets, action),
+        other => other,
+    };
     let (store, notice) = Store::open(&database_path())?;
     let store = Arc::new(store);
     let workspace = workspace(cli.workspace)?;
 
-    match cli.command {
+    match command {
+        Some(Command::Keys { .. }) => {}
         Some(Command::Sessions) => {
             for s in store.sessions("")? {
                 let at = s.workspace.unwrap_or_else(|| "chat".into());
@@ -145,8 +258,14 @@ async fn main() -> Result<()> {
             if let Some(note) = notice {
                 eprintln!("{note}");
             }
-            let outcome =
-                headless(config, store, workspace, prompt, mode, permissions, json).await?;
+            secrets.preload();
+            let task = Headless {
+                prompt,
+                mode,
+                permissions,
+                json,
+            };
+            let outcome = headless(config, secrets, store, workspace, task).await?;
             if outcome != Outcome::Completed {
                 std::process::exit(1);
             }
@@ -170,7 +289,9 @@ async fn main() -> Result<()> {
                 }
                 (None, false) => None,
             };
+            secrets.preload();
             nirmaan_tui::run(nirmaan_tui::Options {
+                secrets,
                 config,
                 config_path: path,
                 store,
@@ -184,17 +305,29 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn headless(
-    config: Config,
-    store: Arc<Store>,
-    workspace: Option<Workspace>,
+/// What `nirmaan run` was asked to do.
+struct Headless {
     prompt: String,
     mode: Option<Mode>,
     permissions: Option<Profile>,
     json: bool,
+}
+
+async fn headless(
+    config: Config,
+    secrets: Arc<Secrets>,
+    store: Arc<Store>,
+    workspace: Option<Workspace>,
+    task: Headless,
 ) -> Result<Outcome> {
+    let Headless {
+        prompt,
+        mode,
+        permissions,
+        json,
+    } = task;
     let (provider, model) = config.active()?;
-    let provider = connect(provider, model)?;
+    let provider = connect(provider, model, &secrets)?;
     let session = store.create_session(workspace.as_ref().map(|w| w.root()))?;
     let cancel = CancellationToken::new();
     let interrupt = cancel.clone();
@@ -203,7 +336,7 @@ async fn headless(
         interrupt.cancel();
     });
     let processes: Arc<Processes> = Arc::default();
-    let (roles, problems) = role_models(&config);
+    let (roles, problems) = role_models(&config, &secrets);
     for problem in problems {
         eprintln!("! {}", printable(&problem));
     }
@@ -229,6 +362,7 @@ async fn headless(
             secret_envs: config.secret_envs(),
             session: Arc::default(),
             processes: processes.clone(),
+            web: Arc::new(Web::new(config.web.clone(), secrets)),
             scratch: None,
         },
         follow_ups: FollowUps::default(),

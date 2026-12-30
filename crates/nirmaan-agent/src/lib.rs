@@ -277,7 +277,7 @@ impl Engine {
     /// The tools this run may use.
     fn specs(&self, run: &Run) -> Vec<ToolSpec> {
         let ctx = &run.ctx;
-        let mut specs = self.tools.specs(ctx.mode, ctx.workspace.is_some());
+        let mut specs = self.tools.specs(ctx);
         if run.agent.is_some() {
             specs.retain(|s| !delegate::MAIN_ONLY.contains(&s.name.as_str()));
         } else if self.delegates(ctx) {

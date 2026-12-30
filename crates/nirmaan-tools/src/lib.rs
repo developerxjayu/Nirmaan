@@ -8,6 +8,7 @@ pub mod process;
 mod session;
 mod shell;
 mod user;
+mod web;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use nirmaan_core::{Approval, Interactor, Mode, PlanStep, Profile, Question, ToolSpec};
 use nirmaan_permissions::{Action, Decision, Policy, Resolved, Workspace};
+pub use nirmaan_web::Web;
 pub use process::Processes;
 use serde_json::Value;
 pub use session::{Files, SessionState};
@@ -75,6 +77,8 @@ pub struct ToolContext {
     pub session: Arc<SessionState>,
     /// Background processes, which outlive any one task.
     pub processes: Arc<Processes>,
+    /// Search and page reading, and the saved keys.
+    pub web: Arc<Web>,
     /// Where this session's long outputs are saved. Readable without asking.
     pub scratch: Option<PathBuf>,
 }
@@ -138,7 +142,7 @@ impl ToolContext {
                 }
             }
         }
-        text
+        self.web.secrets().redact(text)
     }
 }
 
@@ -163,6 +167,11 @@ pub trait Tool: Send + Sync {
 
     /// Whether it needs a project directory.
     fn needs_workspace(&self) -> bool {
+        true
+    }
+
+    /// Whether it is set up well enough to be worth offering.
+    fn offered(&self, _ctx: &ToolContext) -> bool {
         true
     }
 
@@ -191,6 +200,8 @@ impl Registry {
         registry.add(fs::DeleteFile);
         registry.add(shell::RunCommand);
         registry.add(process::ProcessTool);
+        registry.add(web::WebSearch);
+        registry.add(web::WebFetch);
         registry.add(user::AskUser);
         registry.add(user::UpdatePlan);
         registry
@@ -200,13 +211,14 @@ impl Registry {
         self.tools.insert(tool.spec().name, Box::new(tool));
     }
 
-    /// Only the tools that could succeed in this mode.
-    pub fn specs(&self, mode: Mode, has_workspace: bool) -> Vec<ToolSpec> {
-        let read_only = matches!(mode, Mode::Chat | Mode::Plan);
+    /// Only the tools that could succeed here and are set up.
+    pub fn specs(&self, ctx: &ToolContext) -> Vec<ToolSpec> {
+        let read_only = matches!(ctx.mode, Mode::Chat | Mode::Plan);
         self.tools
             .values()
             .filter(|t| !(read_only && t.mutates()))
-            .filter(|t| has_workspace || !t.needs_workspace())
+            .filter(|t| ctx.workspace.is_some() || !t.needs_workspace())
+            .filter(|t| t.offered(ctx))
             .map(|t| t.spec())
             .collect()
     }
@@ -234,11 +246,7 @@ impl Registry {
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
         let Some(tool) = self.tools.get(name) else {
-            let known: Vec<String> = self
-                .specs(ctx.mode, ctx.workspace.is_some())
-                .into_iter()
-                .map(|t| t.name)
-                .collect();
+            let known: Vec<String> = self.specs(ctx).into_iter().map(|t| t.name).collect();
             return Err(ToolError::Invalid(format!(
                 "there is no tool `{name}`. Available: {}",
                 known.join(", ")
@@ -299,7 +307,11 @@ impl Registry {
             return Err(ToolError::Cancelled);
         }
         let spills = tool.spills();
-        let mut output = tool.run(input, ctx).await?;
+        let mut output = tool.run(input, ctx).await.map_err(|error| match error {
+            // A server's error message can repeat the key it was given.
+            ToolError::Failed(message) => ToolError::Failed(ctx.redact(message)),
+            other => other,
+        })?;
         let content = ctx.redact(std::mem::take(&mut output.content));
         let saved = (spills && content.chars().count() > MAX_OUTPUT_CHARS)
             .then(|| ctx.save_output(&content))

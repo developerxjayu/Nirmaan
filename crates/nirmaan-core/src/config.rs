@@ -1,5 +1,5 @@
-//! Persistent configuration. API keys are never stored: providers name an
-//! environment variable instead.
+//! Persistent configuration. API keys are never stored here: providers name an
+//! environment variable, and saved keys live in [`crate::secrets`].
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -91,6 +91,11 @@ impl ProviderConfig {
             .unwrap_or_else(|| self.kind.default_base_url())
             .trim_end_matches('/')
     }
+
+    /// The account a saved key for this provider is filed under.
+    pub fn account(&self) -> String {
+        crate::secrets::account("provider", &self.name, self.url())
+    }
 }
 
 /// How a model exposes reasoning control. Declared, never guessed.
@@ -130,6 +135,221 @@ pub struct ModelConfig {
 impl ModelConfig {
     pub fn key(&self) -> String {
         format!("{}/{}", self.provider, self.id)
+    }
+}
+
+/// The outside services the web tools can use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Service {
+    Tavily,
+    Brave,
+    Firecrawl,
+}
+
+impl Service {
+    pub const ALL: [Service; 3] = [Self::Tavily, Self::Brave, Self::Firecrawl];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Tavily => "tavily",
+            Self::Brave => "brave",
+            Self::Firecrawl => "firecrawl",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tavily => "Tavily",
+            Self::Brave => "Brave Search",
+            Self::Firecrawl => "Firecrawl",
+        }
+    }
+
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            Self::Tavily => "https://api.tavily.com",
+            Self::Brave => "https://api.search.brave.com",
+            Self::Firecrawl => "https://api.firecrawl.dev",
+        }
+    }
+
+    pub fn default_key_env(self) -> &'static str {
+        match self {
+            Self::Tavily => "TAVILY_API_KEY",
+            Self::Brave => "BRAVE_API_KEY",
+            Self::Firecrawl => "FIRECRAWL_API_KEY",
+        }
+    }
+
+    pub fn key_page(self) -> &'static str {
+        match self {
+            Self::Tavily => "https://app.tavily.com",
+            Self::Brave => "https://brave.com/search/api",
+            Self::Firecrawl => "https://firecrawl.dev/app/api-keys",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServiceConfig {
+    pub enabled: bool,
+    /// Another variable to read the key from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    /// A self-hosted or proxied server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+}
+
+impl Default for ServiceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            api_key_env: None,
+            base_url: None,
+        }
+    }
+}
+
+/// Which search service is tried first. Others that are set up stand in when it fails.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchChoice {
+    #[default]
+    Auto,
+    Tavily,
+    Brave,
+    Firecrawl,
+}
+
+impl SearchChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Tavily => "tavily",
+            Self::Brave => "brave",
+            Self::Firecrawl => "firecrawl",
+        }
+    }
+
+    pub fn service(self) -> Option<Service> {
+        match self {
+            Self::Auto => None,
+            Self::Tavily => Some(Service::Tavily),
+            Self::Brave => Some(Service::Brave),
+            Self::Firecrawl => Some(Service::Firecrawl),
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Tavily,
+            Self::Tavily => Self::Brave,
+            Self::Brave => Self::Firecrawl,
+            Self::Firecrawl => Self::Auto,
+        }
+    }
+}
+
+/// How pages are read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FetchMethod {
+    /// Directly, then through Firecrawl if that gets nothing and it is set up.
+    #[default]
+    Auto,
+    Direct,
+    Firecrawl,
+}
+
+impl FetchMethod {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Direct => "direct",
+            Self::Firecrawl => "firecrawl",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Direct,
+            Self::Direct => Self::Firecrawl,
+            Self::Firecrawl => Self::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebConfig {
+    /// Offer the web tools at all.
+    pub enabled: bool,
+    pub search: SearchChoice,
+    pub fetch: FetchMethod,
+    /// Results per search.
+    pub results: u8,
+    /// Tavily's slower, two-credit search.
+    pub deep_search: bool,
+    pub tavily: ServiceConfig,
+    pub brave: ServiceConfig,
+    pub firecrawl: ServiceConfig,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            search: SearchChoice::Auto,
+            fetch: FetchMethod::Auto,
+            results: 6,
+            deep_search: false,
+            tavily: ServiceConfig::default(),
+            brave: ServiceConfig::default(),
+            firecrawl: ServiceConfig::default(),
+        }
+    }
+}
+
+impl WebConfig {
+    pub fn service(&self, service: Service) -> &ServiceConfig {
+        match service {
+            Service::Tavily => &self.tavily,
+            Service::Brave => &self.brave,
+            Service::Firecrawl => &self.firecrawl,
+        }
+    }
+
+    pub fn service_mut(&mut self, service: Service) -> &mut ServiceConfig {
+        match service {
+            Service::Tavily => &mut self.tavily,
+            Service::Brave => &mut self.brave,
+            Service::Firecrawl => &mut self.firecrawl,
+        }
+    }
+
+    pub fn url(&self, service: Service) -> &str {
+        self.service(service)
+            .base_url
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| service.default_base_url())
+            .trim_end_matches('/')
+    }
+
+    pub fn key_env(&self, service: Service) -> &str {
+        self.service(service)
+            .api_key_env
+            .as_deref()
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| service.default_key_env())
+    }
+
+    /// The account a saved key for `service` is filed under.
+    pub fn account(&self, service: Service) -> String {
+        crate::secrets::account("web", service.name(), self.url(service))
     }
 }
 
@@ -185,6 +405,7 @@ pub struct Config {
     /// roles that should not use the main model.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agents: BTreeMap<String, String>,
+    pub web: WebConfig,
     pub models: Vec<ModelConfig>,
 }
 
@@ -198,6 +419,7 @@ impl Default for Config {
             reduced_motion: false,
             limits: Limits::default(),
             agents: BTreeMap::new(),
+            web: WebConfig::default(),
             providers: [Anthropic, Openai, Openrouter, Gemini, Ollama]
                 .into_iter()
                 .map(ProviderConfig::preset)
@@ -270,9 +492,13 @@ impl Config {
 
     /// Environment variables that hold secrets.
     pub fn secret_envs(&self) -> Vec<String> {
+        let web = Service::ALL
+            .iter()
+            .map(|s| self.web.key_env(*s).to_string());
         self.providers
             .iter()
             .filter_map(|p| p.api_key_env.clone())
+            .chain(web)
             .collect()
     }
 }
@@ -280,6 +506,11 @@ impl Config {
 /// `NIRMAAN_HOME` relocates all state, which tests and portable installs use.
 pub fn config_path() -> PathBuf {
     state_dir(dirs::config_dir()).join("config.toml")
+}
+
+/// Where keys go when there is no system credential store.
+pub fn secrets_path() -> PathBuf {
+    state_dir(dirs::config_dir()).join("secrets.toml")
 }
 
 pub fn database_path() -> PathBuf {

@@ -36,6 +36,7 @@ fn context(dir: &std::path::Path, profile: Profile) -> (ToolContext, Arc<Answers
         secret_envs: vec!["NIRMAAN_TEST_SECRET".into()],
         session: Arc::default(),
         processes: Arc::default(),
+        web: Default::default(),
         scratch: None,
     };
     (ctx, user)

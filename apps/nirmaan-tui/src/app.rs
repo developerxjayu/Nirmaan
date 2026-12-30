@@ -7,11 +7,12 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use nirmaan_agent::{context_report, role_models, tools, Engine, FollowUps, Task};
 use nirmaan_core::config::Config;
+use nirmaan_core::secrets::Secrets;
 use nirmaan_core::{Approval, Event, Interactor, Outcome, Question, StepStatus};
 use nirmaan_permissions::Workspace;
 use nirmaan_providers::{connect, ModelInfo};
 use nirmaan_store::{SessionInfo, Store};
-use nirmaan_tools::{CancellationToken, Processes, SessionState, ToolContext};
+use nirmaan_tools::{CancellationToken, Processes, SessionState, ToolContext, Web};
 use ratatui::crossterm::event::{
     Event as Term, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
@@ -28,6 +29,8 @@ pub struct Options {
     pub workspace: Option<Workspace>,
     pub resume: Option<String>,
     pub notice: Option<String>,
+    /// Saved API keys.
+    pub secrets: Arc<Secrets>,
 }
 
 /// How long the keyboard must be quiet before a new dialog takes keys.
@@ -147,6 +150,7 @@ pub struct App {
     state: Arc<SessionState>,
     /// Background processes, which belong to no one session.
     pub processes: Arc<Processes>,
+    pub(crate) secrets: Arc<Secrets>,
     /// Estimated tokens in the context and the budget they count against.
     pub usage: Option<(usize, usize)>,
     /// Set while a new dialog is still ignoring typing: when it last saw some.
@@ -193,6 +197,7 @@ impl App {
             running: None,
             state: Arc::default(),
             processes: Arc::default(),
+            secrets: options.secrets,
             usage: None,
             guard: None,
             silent: 0,
@@ -315,10 +320,9 @@ impl App {
 
     /// Start the engine on a task, or on compacting the session.
     fn launch(&mut self, prompt: String, compact: bool) {
-        let provider = self
-            .config
-            .active()
-            .and_then(|(provider, model)| connect(provider, model).map_err(anyhow::Error::from));
+        let provider = self.config.active().and_then(|(provider, model)| {
+            connect(provider, model, &self.secrets).map_err(anyhow::Error::from)
+        });
         let Some(provider) = self.report(provider) else {
             if !compact {
                 self.set_input(&prompt);
@@ -333,7 +337,7 @@ impl App {
             return;
         };
         let cancel = CancellationToken::new();
-        let (roles, problems) = role_models(&self.config);
+        let (roles, problems) = role_models(&self.config, &self.secrets);
         for problem in problems {
             self.notice(problem);
         }
@@ -368,6 +372,11 @@ impl App {
         });
     }
 
+    /// The web service as currently configured.
+    pub(crate) fn web(&self) -> Arc<Web> {
+        Arc::new(Web::new(self.config.web.clone(), self.secrets.clone()))
+    }
+
     fn tool_context(&self, cancel: CancellationToken) -> ToolContext {
         ToolContext {
             workspace: self.workspace.clone(),
@@ -379,6 +388,7 @@ impl App {
             secret_envs: self.config.secret_envs(),
             session: self.state.clone(),
             processes: self.processes.clone(),
+            web: self.web(),
             scratch: None,
         }
     }

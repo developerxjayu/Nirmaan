@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use nirmaan_core::config::{ProviderConfig, ProviderKind};
+use nirmaan_core::secrets::Secrets;
 use reqwest::{RequestBuilder, Response, StatusCode};
 use serde_json::Value;
 
@@ -15,7 +16,7 @@ pub(crate) struct Http {
 }
 
 impl Http {
-    pub fn new(config: &ProviderConfig) -> Result<Self, ProviderError> {
+    pub fn new(config: &ProviderConfig, secrets: &Secrets) -> Result<Self, ProviderError> {
         let base = config.url().to_string();
         if base.is_empty() {
             return Err(ProviderError::Config(format!(
@@ -23,20 +24,17 @@ impl Http {
                 config.name
             )));
         }
-        let key = match &config.api_key_env {
-            Some(env) => Some(
-                std::env::var(env)
-                    .ok()
-                    .filter(|v| !v.is_empty())
-                    .ok_or_else(|| {
-                        ProviderError::Config(format!(
-                            "set the {env} environment variable to use `{}`",
-                            config.name
-                        ))
-                    })?,
-            ),
-            None => None,
-        };
+        // The environment variable wins; a saved key stands in for it.
+        let key = secrets
+            .key(config.api_key_env.as_deref(), &config.account())
+            .map(|(key, _)| key);
+        if let (None, Some(env)) = (&key, &config.api_key_env) {
+            return Err(ProviderError::Config(format!(
+                "no API key for `{}`: save one with `nirmaan keys set {}` (or /model → API keys), \
+                 or set the {env} environment variable",
+                config.name, config.name
+            )));
+        }
         let loopback = is_loopback(&base);
         if key.is_some() && !loopback && !base.starts_with("https://") {
             return Err(ProviderError::Config(
@@ -47,7 +45,9 @@ impl Http {
             .connect_timeout(Duration::from_secs(30))
             .read_timeout(Duration::from_secs(300))
             // A redirect could carry the key to another host.
-            .redirect(reqwest::redirect::Policy::none());
+            .redirect(reqwest::redirect::Policy::none())
+            // Compressed event streams arrive in lumps.
+            .no_gzip();
         if loopback {
             builder = builder.no_proxy();
         }
@@ -80,19 +80,28 @@ impl Http {
         }
     }
 
+    /// The key is removed before the text is cut, so a cut cannot leave part of it.
     fn scrub(&self, text: &str) -> String {
-        let short: String = text.chars().take(600).collect();
-        match &self.key {
-            Some(key) => short.replace(key.as_str(), "[redacted]"),
-            None => short,
-        }
+        let clean = match &self.key {
+            Some(key) => text.replace(key.as_str(), "[redacted]"),
+            None => text.to_string(),
+        };
+        clean.chars().take(600).collect()
+    }
+
+    /// Which server could not be reached, and why.
+    fn unreachable(&self, error: reqwest::Error) -> ProviderError {
+        let why = nirmaan_core::net::why(&error, error.is_timeout(), error.is_connect());
+        // The path and query stay out: only the server matters here.
+        let server = error
+            .url()
+            .map(|url| format!("{}: ", url.origin().ascii_serialization()))
+            .unwrap_or_default();
+        ProviderError::Network(self.scrub(&format!("{server}{why}")))
     }
 
     pub async fn send(&self, request: RequestBuilder) -> Result<Response, ProviderError> {
-        let response = request
-            .send()
-            .await
-            .map_err(|e| ProviderError::Network(self.scrub(&e.to_string())))?;
+        let response = request.send().await.map_err(|e| self.unreachable(e))?;
         let status = response.status();
         if status.is_success() {
             return Ok(response);
@@ -117,7 +126,7 @@ impl Http {
         let mut stream = response.bytes_stream();
         let mut buffer: Vec<u8> = Vec::new();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| ProviderError::Network(self.scrub(&e.to_string())))?;
+            let chunk = chunk.map_err(|e| self.unreachable(e))?;
             buffer.extend_from_slice(&chunk);
             // Decode whole lines only, so split UTF-8 sequences stay intact.
             while let Some(end) = buffer.iter().position(|&b| b == b'\n') {

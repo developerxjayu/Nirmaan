@@ -713,7 +713,7 @@ pub fn report(
 ) -> Result<String> {
     let delegates = limits.delegation && ctx.workspace.is_some();
     let system = prompt::system(ctx, store, None, delegates);
-    let mut specs = tools.specs(ctx.mode, ctx.workspace.is_some());
+    let mut specs = tools.specs(ctx);
     if delegates {
         specs.push(delegate::spec(ctx.mode));
     }

@@ -7,7 +7,7 @@ mod workspace;
 
 use std::path::{Path, PathBuf};
 
-use nirmaan_core::{Mode, Profile};
+use nirmaan_core::{Mode, Profile, Reach};
 pub use workspace::{Resolved, Workspace};
 
 #[derive(Debug, Clone)]
@@ -31,6 +31,17 @@ pub enum Action {
     },
     Memory {
         note: String,
+    },
+    /// A query sent to a search service.
+    Search {
+        query: String,
+        service: String,
+    },
+    /// A page read from the web. `site` is its host, with any unusual port.
+    Fetch {
+        url: String,
+        site: String,
+        reach: Reach,
     },
 }
 
@@ -56,6 +67,15 @@ impl Action {
                 background: true,
             } => format!("Run in the background: {command}"),
             Self::Memory { note } => format!("Save project note: {note}"),
+            Self::Search { query, service } => format!("Search the web with {service}: {query}"),
+            Self::Fetch { url, site, reach } => {
+                let kind = match reach {
+                    Reach::Public => "",
+                    Reach::Local => " (a server on this machine)",
+                    Reach::Private => " (a device on your private network)",
+                };
+                format!("Fetch {url}{kind}\nFor this session would cover every page on {site}.")
+            }
         }
     }
 
@@ -67,6 +87,8 @@ impl Action {
                 "write:workspace".into()
             }
             Self::Memory { .. } => "memory".into(),
+            Self::Search { .. } => "web:search".into(),
+            Self::Fetch { site, .. } => format!("web:fetch:{site}"),
             other => other.describe(),
         }
     }
@@ -89,11 +111,13 @@ pub struct Policy {
 impl Policy {
     pub fn decide(&self, action: &Action) -> Decision {
         use Decision::*;
-        if !self.has_workspace {
+        // Looking things up needs no project and changes nothing in one.
+        let web = matches!(action, Action::Search { .. } | Action::Fetch { .. });
+        if !self.has_workspace && !web {
             return Deny("there is no active workspace, so only chat is available".into());
         }
         let read_only = matches!(self.mode, Mode::Chat | Mode::Plan);
-        if read_only && !matches!(action, Action::Read { .. }) {
+        if read_only && !web && !matches!(action, Action::Read { .. }) {
             return Deny(format!("{} mode is read-only", self.mode.label()));
         }
         if let Action::Command { command, .. } = action {
@@ -108,6 +132,14 @@ impl Policy {
             | (Profile::Unrestricted, Action::Delete { path, inside }) => {
                 *inside || !is_sensitive(path)
             }
+            // The user's own network is never reached without being asked.
+            (
+                _,
+                Action::Fetch {
+                    reach: Reach::Private,
+                    ..
+                },
+            ) => false,
             (Profile::Unrestricted, _) => true,
             (_, Action::Read { path, inside }) => *inside && !is_sensitive(path),
             (Profile::Ask, _) => false,
@@ -123,6 +155,10 @@ impl Policy {
             ) => !background && is_read_only_command(command),
             (Profile::Balanced, Action::Memory { .. }) => true,
             (Profile::Balanced, Action::Delete { .. }) => false,
+            // A query goes to the service the user set up. An address goes to
+            // whoever owns it, and could carry data there.
+            (Profile::Balanced, Action::Search { .. }) => true,
+            (Profile::Balanced, Action::Fetch { .. }) => false,
         };
         if allow {
             Allow
@@ -290,6 +326,47 @@ mod tests {
             ..policy(Mode::Build, Profile::Unrestricted)
         };
         assert!(matches!(p.decide(&command("ls")), Decision::Deny(_)));
+    }
+
+    fn fetch(reach: Reach) -> Action {
+        Action::Fetch {
+            url: "https://example.com/a?b=1".into(),
+            site: "example.com".into(),
+            reach,
+        }
+    }
+
+    #[test]
+    fn looking_things_up_works_without_a_project_and_in_read_only_modes() {
+        let search = Action::Search {
+            query: "q".into(),
+            service: "Tavily".into(),
+        };
+        let chat_without_project = Policy {
+            has_workspace: false,
+            ..policy(Mode::Chat, Profile::Balanced)
+        };
+        assert_eq!(chat_without_project.decide(&search), Decision::Allow);
+        assert_eq!(
+            chat_without_project.decide(&fetch(Reach::Public)),
+            Decision::Ask
+        );
+        let asking = policy(Mode::Plan, Profile::Ask);
+        assert_eq!(asking.decide(&search), Decision::Ask);
+    }
+
+    #[test]
+    fn addresses_are_asked_about_by_site_and_private_ones_always() {
+        let balanced = policy(Mode::Build, Profile::Balanced);
+        for reach in [Reach::Public, Reach::Local, Reach::Private] {
+            assert_eq!(balanced.decide(&fetch(reach)), Decision::Ask, "{reach:?}");
+        }
+        let unrestricted = policy(Mode::Build, Profile::Unrestricted);
+        assert_eq!(unrestricted.decide(&fetch(Reach::Public)), Decision::Allow);
+        assert_eq!(unrestricted.decide(&fetch(Reach::Local)), Decision::Allow);
+        assert_eq!(unrestricted.decide(&fetch(Reach::Private)), Decision::Ask);
+        // One approval for a session covers the site, not only that page.
+        assert_eq!(fetch(Reach::Public).approval_key(), "web:fetch:example.com");
     }
 
     #[test]
