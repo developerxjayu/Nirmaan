@@ -18,9 +18,27 @@ file it reads. So limits are enforced in code, not only in the prompt.
 | Write outside workspace | prompt | prompt | yes (credential files: prompt) |
 | Delete | prompt | prompt | yes (credential files outside: prompt) |
 | Command | prompt | small read-only list, else prompt | yes |
+| Web search | prompt | yes | yes |
+| Fetch a page | prompt | prompt (per site) | yes |
+| Fetch from your private network | prompt | prompt | prompt |
 
 Always: no workspace means no file or command access; `chat` and `plan` are
-read-only; a few obviously destructive commands are refused.
+read-only; a few obviously destructive commands are refused. Searching and
+reading pages change nothing, so they work in every mode.
+
+## Web access
+
+- Cloud metadata and link-local addresses are never fetched.
+- A public name that resolves to this machine or your network is refused, and the
+  checked address is the one connected to, so a second lookup cannot differ.
+  Through an HTTP proxy the proxy resolves names, so that check is the proxy's.
+- Only `http` and `https`; addresses with a user name or password are refused.
+- A search query or address that contains a saved key is refused. Other private
+  data could still leave through a query or an address the model composes:
+  search is allowed without asking in `balanced`, so use `ask` or `/web-search`
+  → off for sensitive projects.
+- What a page says is untrusted. The model is told so, but can still be misled;
+  the permission prompts are the real limit.
 
 ## Limits of these protections
 
@@ -36,9 +54,21 @@ read-only; a few obviously destructive commands are refused.
 
 ## Keys and data
 
-- Config stores the *name* of the environment variable, never the key. No OS
-  keychain support yet.
-- Keys are not sent over plain HTTP except to this machine, redirects are not
-  followed, and keys are removed from error text.
-- The session database holds prompts, file contents and command output
-  unencrypted (mode 0600 on Unix). Exports contain them too: check before sharing.
+- `config.toml` holds variable names, never keys.
+- Saved keys go to the system keychain, or where there is none to
+  `secrets.toml` (mode 0600 on Unix, **not encrypted**; on Windows it relies on
+  your profile folder's permissions).
+- A saved key is bound to the server it was saved for.
+- Keys are sent only over HTTPS, or plain HTTP to this machine; redirects from
+  APIs are not followed; keys are removed from error text and tool output.
+  Redaction matches the exact text, so an encoded or split key gets through.
+- A command you approve can read the secrets file, like anything of yours.
+- The session database holds prompts, file contents, page text and command
+  output unencrypted (mode 0600 on Unix). Exports contain them too.
+
+## Installing and updating
+
+The install scripts check a release's SHA-256 against the list published with
+it. That catches damaged downloads, not a compromised repository: there is no
+signature. Nirmaan never updates itself; `nirmaan update` only asks GitHub for
+the newest release name when you run it.
