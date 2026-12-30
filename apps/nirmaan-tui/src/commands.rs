@@ -37,6 +37,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/export", "Save this session as Markdown"),
     ("/clear", "Clear this session's history"),
     ("/doctor", "Check the setup"),
+    ("/update", "Check for a newer release and how to update"),
     ("/quit", "Leave Nirmaan"),
     ("/exit", "Leave Nirmaan"),
 ];
@@ -527,6 +528,7 @@ pub fn run(app: &mut App, line: &str) {
             Act::ConfirmClear,
         ),
         "/doctor" => return doctor(app),
+        "/update" => return update(app),
         other => return app.notice(format!("Unknown command {other}. Try /help.")),
     };
     app.overlays.push(Overlay::Menu(menu));
@@ -592,6 +594,16 @@ fn doctor(app: &mut App) {
         text.push_str("Web tools: off\n");
     }
     app.notice(text);
+}
+
+/// Asks GitHub in the background, so the interface stays usable.
+fn update(app: &mut App) {
+    app.notice("Checking for a newer release…");
+    let requests = app.requests.clone();
+    tokio::spawn(async move {
+        let said = nirmaan_web::release::report(env!("CARGO_PKG_VERSION")).await;
+        let _ = requests.send(Request::Notice(said));
+    });
 }
 
 fn set_model(app: &mut App, key: String) {

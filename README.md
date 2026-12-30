@@ -3,19 +3,33 @@
 A terminal coding agent written in Rust. It reads your project, edits files, runs
 commands, checks the result and reports only what actually happened.
 
-**Early development.** The core loop, permissions, file and shell tools, sessions
-and a terminal interface work. Web search, subagents, GitHub tools and several
-other planned features are not built yet. **No real model API has been called**:
-providers are tested against a local fake server only. See
-[implementation status](docs/development/IMPLEMENTATION_STATUS.md).
+**Early development (0.2).** The agent loop, context management, permissions,
+file and shell tools, subagents, background processes, web search and page
+reading, sessions and a terminal interface work. GitHub tools and several other
+planned features are not built yet. **No real model or search API has been
+called**: providers and search services are tested against local stand-in
+servers only. See [implementation status](docs/development/IMPLEMENTATION_STATUS.md).
 
 ## Quick start
 
-```sh
-git clone https://github.com/developerxjayu/Nirmaan && cd Nirmaan
-cargo install --path apps/nirmaan-cli
+Linux, macOS, Raspberry Pi and Android (Termux):
 
-export ANTHROPIC_API_KEY=...      # or another provider, see the user guide
+```sh
+curl -fsSL https://raw.githubusercontent.com/developerxjayu/Nirmaan/main/scripts/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/developerxjayu/Nirmaan/main/scripts/install.ps1 | iex
+```
+
+Until a release is published this builds from source, so install Rust and a C
+compiler first: see [installing and updating](docs/user-guide/INSTALLATION.md).
+Then:
+
+```sh
+nirmaan keys set anthropic        # or openrouter, openai, gemini
 cd ~/code/my-project
 nirmaan
 ```
@@ -28,10 +42,13 @@ nirmaan run "explain what this project does" --mode chat
 
 ## What it does today
 
-- Agent loop with tool use, retries, interruption, stall detection and context compaction
+- Agent loop with tool use, retries, interruption, stall detection and layered context compaction
 - Modes `chat`, `plan`, `build`, `goal`; permission profiles `ask`, `balanced`, `unrestricted`
-- Tools: read, list, search, write, edit and delete files; run commands; ask you; plan; remember
+- Tools: read, list, search, write, edit and delete files; run commands, also in the background; ask you; plan; remember
+- Subagents that explore, review or carry out a piece of work in their own context
+- Web search (Tavily, Brave, Firecrawl) and page reading, with page text treated as untrusted
 - Providers: Anthropic, OpenAI, OpenRouter, Gemini, Ollama and other OpenAI-compatible APIs
+- API keys saved in the system keychain, or a private file
 - Saved sessions and per-project notes in SQLite
 - Terminal UI with a slash menu, activity timeline, session sidebar and follow-up queue
 
@@ -41,7 +58,7 @@ rights. Read [SECURITY](docs/architecture/SECURITY.md) before using
 
 ## Documentation
 
-- User guide: [installation](docs/user-guide/INSTALLATION.md),
+- User guide: [installing and updating](docs/user-guide/INSTALLATION.md),
   [configuration](docs/user-guide/CONFIGURATION.md),
   [commands](docs/user-guide/COMMANDS.md),
   [providers](docs/user-guide/PROVIDERS.md),

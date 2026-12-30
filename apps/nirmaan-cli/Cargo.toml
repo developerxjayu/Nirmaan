@@ -14,6 +14,7 @@ nirmaan-permissions.workspace = true
 nirmaan-providers.workspace = true
 nirmaan-store.workspace = true
 nirmaan-tools.workspace = true
+nirmaan-web.workspace = true
 nirmaan-tui.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true

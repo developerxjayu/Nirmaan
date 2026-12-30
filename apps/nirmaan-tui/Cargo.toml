@@ -10,6 +10,7 @@ nirmaan-permissions.workspace = true
 nirmaan-providers.workspace = true
 nirmaan-store.workspace = true
 nirmaan-tools.workspace = true
+nirmaan-web.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 ratatui.workspace = true

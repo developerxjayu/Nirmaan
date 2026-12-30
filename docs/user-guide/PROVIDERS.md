@@ -11,9 +11,12 @@ None of these has been tried against the real service yet.
 | ollama | none | `http://localhost:11434/v1` |
 | openai-compatible | your choice | you set it |
 
-Add one with `/model` → *Add a provider*: name, type, base URL, and the name of
-the environment variable holding the key (never the key itself). Then
-*Discover* lists its models, or type a model id.
+Add one with `/model` → *Add a provider*: name, type, base URL, the name of the
+environment variable that may hold the key, then the key itself (typed hidden;
+press Enter to skip). Then *Discover* lists its models, or type a model id.
+
+To save or replace a key later: `/model` → *API keys*, or
+`nirmaan keys set NAME`. See [configuration](CONFIGURATION.md#api-keys).
 
 Only Anthropic's default model is preconfigured. For others, add a model first.
 Using an existing provider name replaces that provider.

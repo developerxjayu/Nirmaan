@@ -6,6 +6,8 @@
 nirmaan [--workspace DIR] [--model provider/id] [--continue | --resume ID]
 nirmaan run "task" [--mode M] [--permissions P] [--json]
 nirmaan sessions
+nirmaan keys set NAME | list | remove NAME
+nirmaan update
 ```
 
 `run` exits with status 1 if the task does not complete. A task can complete
@@ -22,10 +24,15 @@ anything needing approval is refused.
 | `/sessions`, `/session`, `/new` | Browse, rename, delete, clear, export, start |
 | `/workspace` | Select the project directory |
 | `/memory` | View and delete project notes |
+| `/context`, `/compact` | Show what fills the context window; summarise older turns |
+| `/subagents` | What subagents did, and their limits |
+| `/processes` | Background processes: output, stop, restart |
+| `/web-search` | Web search and page reading: keys, services, tests |
 | `/agent-config` | Limits and animation |
 | `/queue` | Remove queued messages |
 | `/export`, `/clear` | Save as Markdown, or clear history |
-| `/doctor` | Show setup and whether key variables are set |
+| `/doctor` | Show the setup and where each key comes from |
+| `/update` | Check for a newer release and show how to update |
 | `/quit`, `/exit` | Leave |
 
 | Key | |

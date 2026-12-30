@@ -52,6 +52,8 @@ enum Command {
     },
     /// List saved sessions
     Sessions,
+    /// Check for a newer release and show how to update
+    Update,
     /// Save API keys, so they need not be in the environment
     Keys {
         #[command(subcommand)]
@@ -226,6 +228,14 @@ fn workspace(explicit: Option<PathBuf>) -> Result<Option<Workspace>> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    // Works even when the configuration does not load: a newer version may be the fix.
+    if matches!(cli.command, Some(Command::Update)) {
+        println!(
+            "{}",
+            nirmaan_web::release::report(env!("CARGO_PKG_VERSION")).await
+        );
+        return Ok(());
+    }
     let path = config_path();
     let mut config = Config::load(&path)?;
     if let Some(model) = cli.model {
@@ -242,7 +252,7 @@ async fn main() -> Result<()> {
     let workspace = workspace(cli.workspace)?;
 
     match command {
-        Some(Command::Keys { .. }) => {}
+        Some(Command::Keys { .. } | Command::Update) => {}
         Some(Command::Sessions) => {
             for s in store.sessions("")? {
                 let at = s.workspace.unwrap_or_else(|| "chat".into());

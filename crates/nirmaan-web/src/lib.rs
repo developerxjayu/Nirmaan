@@ -7,6 +7,7 @@
 pub mod address;
 mod extract;
 mod fetch;
+pub mod release;
 mod service;
 
 use std::sync::Arc;
