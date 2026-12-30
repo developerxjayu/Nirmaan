@@ -178,7 +178,10 @@ async fn secrets_are_not_handed_to_background_processes() {
         "echo \"value=[$NIRMAAN_TEST_SECRET]\""
     };
     run(&registry, &ctx, "run_command", start(command)).await;
-    until("the command to finish", || ctx.processes.running().is_empty()).await;
+    until("the command to finish", || {
+        ctx.processes.running().is_empty()
+    })
+    .await;
     let output = ctx.processes.output(1, 5).unwrap();
     assert!(output.contains("value=[]"), "{output}");
 }
