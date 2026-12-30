@@ -8,9 +8,8 @@
 #
 # It downloads a released binary and checks its SHA-256. When there is none yet,
 # it builds from source with cargo, which takes a while.
-$ErrorActionPreference = 'Stop'
-
 function Install-Nirmaan {
+    $ErrorActionPreference = 'Stop'
     $repo = if ($env:NIRMAAN_REPO) { $env:NIRMAAN_REPO } else { 'https://github.com/developerxjayu/Nirmaan' }
     $version = if ($env:NIRMAAN_VERSION) { $env:NIRMAAN_VERSION } else { 'latest' }
     $dir = if ($env:NIRMAAN_INSTALL_DIR) { $env:NIRMAAN_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\nirmaan' }
@@ -40,7 +39,7 @@ function Install-Nirmaan {
             $built = "$tmp\unpacked\nirmaan.exe"
         }
         else {
-            Write-Host 'No released binary yet. Building from source; this can take several minutes.'
+            Write-Host 'No released binary could be downloaded. Building from source; this can take several minutes.'
             if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
                 throw 'Building needs Rust with the MSVC build tools: install from https://rustup.rs, open a new terminal and run this again.'
             }

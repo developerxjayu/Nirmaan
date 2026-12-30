@@ -146,7 +146,8 @@ main() {
 
   triple=$(target)
   if [ "$source_only" = 1 ] || [ -z "$triple" ] || ! from_release; then
-    [ "$source_only" = 1 ] || say "No released binary for this system yet."
+    [ "$source_only" = 1 ] ||
+      say "No released binary could be downloaded for this system, so building from source."
     from_source
   fi
 
