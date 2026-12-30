@@ -75,7 +75,9 @@ of Nirmaan first.
 
 **Coming from 0.1.0:** in your copy of the source run
 `git pull && cargo install --path apps/nirmaan-cli --force`, then check that
-`nirmaan --version` says 0.2.0. Nothing needs migrating.
+`nirmaan --version` says 0.2.0. Nothing needs migrating. If you switch to the
+install script instead, remove the old copy with `cargo uninstall nirmaan-cli`
+so that it is not the one that runs.
 
 ## Building by hand
 

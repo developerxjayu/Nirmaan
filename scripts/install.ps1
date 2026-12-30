@@ -60,6 +60,13 @@ function Install-Nirmaan {
 
         Write-Host ''
         Write-Host "Installed $(& $exe --version) to $exe"
+        # An earlier install elsewhere, often by cargo, could keep being the one that runs.
+        $other = Get-Command nirmaan -CommandType Application -All -ErrorAction SilentlyContinue |
+            Where-Object { $_.Source -ne $exe } | Select-Object -First 1
+        if ($other) {
+            Write-Host "Another copy is at $($other.Source), and typing nirmaan may run that one."
+            Write-Host 'Remove it (after cargo install: cargo uninstall nirmaan-cli), then check nirmaan --version.'
+        }
         $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
         if (($userPath -split ';') -notcontains $dir) {
             $joined = if ($userPath) { "$($userPath.TrimEnd(';'));$dir" } else { $dir }

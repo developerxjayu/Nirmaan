@@ -140,6 +140,8 @@ main() {
     fi
   fi
 
+  [ "$dir" = / ] || dir=${dir%/}
+
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
   trap 'exit 1' INT TERM
@@ -153,6 +155,12 @@ main() {
 
   say ""
   say "Installed $("$dir/nirmaan" --version) to $dir/nirmaan"
+  # An earlier install elsewhere, often by cargo, could keep being the one that runs.
+  other=$(command -v nirmaan 2>/dev/null || true)
+  if [ -n "$other" ] && [ "$other" != "$dir/nirmaan" ]; then
+    say "Another copy is at $other, and typing nirmaan may run that one."
+    say "Remove it (after cargo install: cargo uninstall nirmaan-cli), then check nirmaan --version."
+  fi
   case ":$PATH:" in
     *":$dir:"*) ;;
     *)
