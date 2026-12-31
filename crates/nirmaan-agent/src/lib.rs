@@ -91,6 +91,8 @@ enum Stop {
 #[derive(Default)]
 struct Evidence {
     changed: BTreeSet<String>,
+    /// The old names of renamed files.
+    renamed_from: BTreeSet<String>,
     /// Files a command changed, found by comparing the project around it.
     by_commands: BTreeSet<String>,
     /// Commands run since the last file change, and whether each exited 0.
@@ -224,7 +226,7 @@ struct Progress {
 struct Finished {
     content: String,
     failed: bool,
-    change: Option<Change>,
+    changes: Vec<Change>,
     plan: Option<Vec<PlanStep>>,
     /// What a subagent's tools showed.
     delegated: Option<Evidence>,
@@ -284,6 +286,7 @@ impl Engine {
                     let reported: BTreeSet<_> = evidence
                         .changed
                         .iter()
+                        .chain(&evidence.renamed_from)
                         .filter_map(|path| workspace.resolve(path).ok())
                         .map(|resolved| resolved.path)
                         .collect();
@@ -716,7 +719,7 @@ impl Engine {
             Ok(Ok(out)) => Finished {
                 content: out.content,
                 failed: out.failed,
-                change: out.change,
+                changes: out.changes,
                 plan: out.plan,
                 delegated: None,
             },
@@ -727,7 +730,7 @@ impl Engine {
                     error => error.to_string(),
                 },
                 failed: true,
-                change: None,
+                changes: Vec::new(),
                 plan: None,
                 delegated: None,
             },
@@ -757,7 +760,7 @@ impl Engine {
         let Finished {
             mut content,
             failed,
-            change,
+            changes,
             plan,
             delegated,
         } = finished;
@@ -769,6 +772,7 @@ impl Engine {
             } else {
                 // Their checks ran after their last change, so ours are stale.
                 progress.evidence.changed.extend(theirs.changed);
+                progress.evidence.renamed_from.extend(theirs.renamed_from);
                 progress.evidence.checks = theirs.checks;
                 progress.repeats.clear();
             }
@@ -783,28 +787,36 @@ impl Engine {
                 progress.evidence.checks.push((command.into(), !failed));
             }
         }
-        if let Some(change) = change {
-            progress.evidence.changed.insert(change.path.clone());
+        if !changes.is_empty() {
             progress.evidence.checks.clear();
             // A real change is progress, so earlier repeats no longer count.
             progress.repeats.clear();
+        }
+        for change in changes {
+            progress.evidence.changed.insert(change.path.clone());
+            let shown = match &change.from {
+                Some(from) => {
+                    progress.evidence.renamed_from.insert(from.clone());
+                    format!("{from} → {}", change.path)
+                }
+                None => change.path.clone(),
+            };
             let times = progress
                 .changes
-                .entry(format!("{}\u{0}{}", change.path, change.diff))
+                .entry(format!("{shown}\u{0}{}", change.diff))
                 .or_insert(0);
             *times += 1;
             if *times >= REPEAT_WARNING {
                 content.push_str(&format!(
-                    "\n\n{HARNESS} You have made this exact change to {} {times} times. You are \
-                     going back and forth; stop and reconsider.",
-                    change.path
+                    "\n\n{HARNESS} You have made this exact change to {shown} {times} times. You \
+                     are going back and forth; stop and reconsider."
                 ));
             }
             stalled |= *times >= REPEAT_LIMIT;
             self.emit(
                 run,
                 Event::FileChanged {
-                    path: change.path,
+                    path: shown,
                     kind: change.kind.into(),
                     diff: change.diff,
                 },

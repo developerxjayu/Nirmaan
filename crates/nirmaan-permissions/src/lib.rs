@@ -24,6 +24,12 @@ pub enum Action {
         path: PathBuf,
         inside: bool,
     },
+    /// A file renamed, with no file replaced by it.
+    Move {
+        from: PathBuf,
+        to: PathBuf,
+        inside: bool,
+    },
     /// `background` keeps it running after the task.
     Command {
         command: String,
@@ -58,6 +64,9 @@ impl Action {
             Self::Read { path, inside } => format!("Read {}{}", path.display(), at(inside)),
             Self::Write { path, inside } => format!("Write {}{}", path.display(), at(inside)),
             Self::Delete { path, inside } => format!("Delete {}{}", path.display(), at(inside)),
+            Self::Move { from, to, inside } => {
+                format!("Move {} to {}{}", from.display(), to.display(), at(inside))
+            }
             Self::Command {
                 command,
                 background: false,
@@ -84,6 +93,16 @@ impl Action {
         match self {
             // Ordinary workspace writes share one grant; anything riskier is per path.
             Self::Write { path, inside: true } if !is_protected(path) && !is_sensitive(path) => {
+                "write:workspace".into()
+            }
+            Self::Move {
+                from,
+                to,
+                inside: true,
+            } if ![from, to]
+                .iter()
+                .any(|p| is_protected(p) || is_sensitive(p)) =>
+            {
                 "write:workspace".into()
             }
             Self::Memory { .. } => "memory".into(),
@@ -132,6 +151,9 @@ impl Policy {
             | (Profile::Unrestricted, Action::Delete { path, inside }) => {
                 *inside || !is_sensitive(path)
             }
+            (Profile::Unrestricted, Action::Move { from, to, inside }) => {
+                *inside || !(is_sensitive(from) || is_sensitive(to))
+            }
             // The user's own network is never reached without being asked.
             (
                 _,
@@ -153,6 +175,14 @@ impl Policy {
                     background,
                 },
             ) => !background && is_read_only_command(command),
+            // Renaming loses nothing, but must not make a secret or a hook
+            // look like an ordinary file, or the other way round.
+            (Profile::Balanced, Action::Move { from, to, inside }) => {
+                *inside
+                    && ![from, to]
+                        .iter()
+                        .any(|p| is_sensitive(p) || is_protected(p))
+            }
             (Profile::Balanced, Action::Memory { .. }) => true,
             (Profile::Balanced, Action::Delete { .. }) => false,
             // A query goes to the service the user set up. An address goes to
@@ -384,6 +414,29 @@ mod tests {
         ] {
             assert_eq!(p.decide(&risky), Decision::Ask, "{risky:?}");
         }
+    }
+
+    #[test]
+    fn renaming_is_free_only_between_ordinary_files() {
+        let p = policy(Mode::Build, Profile::Balanced);
+        let rename = |from: &str, to: &str| Action::Move {
+            from: from.into(),
+            to: to.into(),
+            inside: true,
+        };
+        assert_eq!(p.decide(&rename("/w/a.rs", "/w/src/b.rs")), Decision::Allow);
+        for risky in [
+            rename("/w/.env", "/w/env.txt"),
+            rename("/w/a.txt", "/w/.env"),
+            rename("/w/x", "/w/.git/hooks/pre-commit"),
+        ] {
+            assert_eq!(p.decide(&risky), Decision::Ask, "{risky:?}");
+        }
+        let plan = policy(Mode::Plan, Profile::Unrestricted);
+        assert!(matches!(
+            plan.decide(&rename("/w/a", "/w/b")),
+            Decision::Deny(_)
+        ));
     }
 
     #[test]

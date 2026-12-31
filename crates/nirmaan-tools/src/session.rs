@@ -70,6 +70,24 @@ impl Files {
         );
     }
 
+    /// The agent renamed a file, possibly changing it on the way. What it knew
+    /// about the old name now describes the new one.
+    pub(crate) fn moved(&self, from: &Path, to: &Path, content: Option<&str>) {
+        let mut map = self.map();
+        let seen = map.remove(from);
+        map.remove(to);
+        if let (Some(seen), Some(content)) = (seen, content) {
+            let whole = seen.whole;
+            map.insert(
+                to.to_path_buf(),
+                Seen {
+                    digest: digest(content),
+                    whole,
+                },
+            );
+        }
+    }
+
     pub(crate) fn forget(&self, path: &Path) {
         self.map().remove(path);
     }

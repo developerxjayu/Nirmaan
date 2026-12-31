@@ -245,7 +245,7 @@ fn refused(content: impl Into<String>) -> Finished {
     Finished {
         content: content.into(),
         failed: true,
-        change: None,
+        changes: Vec::new(),
         plan: None,
         delegated: None,
     }
@@ -379,7 +379,7 @@ fn report(
     Finished {
         content,
         failed: !completed,
-        change: None,
+        changes: Vec::new(),
         plan: None,
         delegated: Some(evidence),
     }

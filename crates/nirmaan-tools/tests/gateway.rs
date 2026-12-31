@@ -53,7 +53,7 @@ async fn chat_mode_cannot_write_and_build_mode_can() {
 
     let (build, _) = context(dir.path(), Mode::Build, Approval::Deny);
     let out = tools.execute("write_file", input, &build).await.unwrap();
-    assert_eq!(out.change.unwrap().kind, "created");
+    assert_eq!(out.changes[0].kind, "created");
     assert_eq!(
         std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
         "hi\n"

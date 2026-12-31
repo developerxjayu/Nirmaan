@@ -10,7 +10,7 @@ use nirmaan_core::config::Limits;
 use nirmaan_core::{Block, Event, Message, PlanStep, Role, StepStatus, ToolSpec};
 use nirmaan_providers::{ProviderError, Request};
 use nirmaan_store::Store;
-use nirmaan_tools::{truncate, Registry, ToolContext};
+use nirmaan_tools::{patched_files, truncate, Registry, ToolContext};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -281,7 +281,11 @@ fn stub(call: Option<&(String, Value)>, content: &str, failed: bool) -> String {
     let what = match name {
         "read_file" | "write_file" | "edit_file" | "list_dir" => format!("{name} {}", arg("path")),
         "run_command" => format!("run_command `{}`", arg("command")),
-        "search_files" => format!("search_files /{}/", arg("pattern")),
+        "search_files" => format!("search_files /{}/ {}", arg("pattern"), arg("name")),
+        "apply_patch" => {
+            let files = patched_files(input["patch"].as_str().unwrap_or(""));
+            format!("apply_patch {}", first_chars(&files.join(", "), 120))
+        }
         _ => name.into(),
     };
     let lines = content.lines().count();
@@ -429,6 +433,12 @@ impl Digest {
                         match name.as_str() {
                             "write_file" | "edit_file" | "delete_file" => {
                                 latest(&mut self.changed, path)
+                            }
+                            "apply_patch" => {
+                                let patch = input["patch"].as_str().unwrap_or("");
+                                for file in patched_files(patch) {
+                                    latest(&mut self.changed, &file);
+                                }
                             }
                             "read_file" => latest(&mut self.read, path),
                             "update_plan" => {

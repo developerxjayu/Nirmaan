@@ -4,6 +4,8 @@
 //! the same permission checks.
 
 mod fs;
+mod matching;
+mod patch;
 pub mod process;
 mod session;
 mod shell;
@@ -21,6 +23,7 @@ pub use nirmaan_checkpoint::{Checkpoints, Recorder, Step};
 use nirmaan_core::{Approval, Interactor, Mode, PlanStep, Profile, Question, ToolSpec};
 use nirmaan_permissions::{Action, Decision, Policy, Resolved, Workspace};
 pub use nirmaan_web::Web;
+pub use patch::patched_files;
 pub use process::Processes;
 use serde_json::Value;
 pub use session::{Files, SessionState};
@@ -45,6 +48,8 @@ pub struct Change {
     pub path: String,
     pub kind: &'static str,
     pub diff: String,
+    /// The old name, when the file was renamed.
+    pub from: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -52,7 +57,8 @@ pub struct ToolOutput {
     pub content: String,
     /// The tool ran, but what it ran reported failure.
     pub failed: bool,
-    pub change: Option<Change>,
+    /// The files this call changed.
+    pub changes: Vec<Change>,
     pub plan: Option<Vec<PlanStep>>,
 }
 
@@ -201,6 +207,7 @@ impl Registry {
         registry.add(fs::WriteFile);
         registry.add(fs::EditFile);
         registry.add(fs::DeleteFile);
+        registry.add(patch::ApplyPatch);
         registry.add(shell::RunCommand);
         registry.add(process::ProcessTool);
         registry.add(web::WebSearch);
@@ -336,7 +343,7 @@ impl Registry {
                 path.display()
             ));
         }
-        if let Some(change) = &mut output.change {
+        for change in &mut output.changes {
             change.diff = truncate(ctx.redact(std::mem::take(&mut change.diff)), 12_000);
         }
         Ok(output)
@@ -354,6 +361,7 @@ async fn note_before(
     for action in actions {
         match action {
             Action::Write { path, .. } | Action::Delete { path, .. } => files.push(path.clone()),
+            Action::Move { from, to, .. } => files.extend([from.clone(), to.clone()]),
             Action::Command { .. } => command = true,
             _ => {}
         }
