@@ -16,7 +16,7 @@ mod secret;
 
 use std::path::{Path, PathBuf};
 
-pub use record::Recorder;
+pub use record::{Recorder, Step};
 pub use restore::{Checkpoint, Direction, Plan, Report};
 pub use secret::is_secret;
 use serde::{Deserialize, Serialize};
@@ -86,6 +86,39 @@ pub struct FileChange {
     /// Relative to the project, with `/` between folders.
     pub path: String,
     pub kind: Kind,
+}
+
+/// Where checkpoints are kept and how. One per installation.
+#[derive(Debug, Clone)]
+pub struct Checkpoints {
+    /// The folder holding every project's store.
+    pub base: PathBuf,
+    /// The user's home, which is never saved as a whole.
+    pub home: Option<PathBuf>,
+    pub settings: Settings,
+}
+
+impl Checkpoints {
+    pub async fn open(&self, workspace: &Path) -> Result<Shadow, Error> {
+        Shadow::open(&self.base, workspace, self.home.as_deref(), self.settings).await
+    }
+
+    /// Whether anything was ever saved for `workspace`, without creating a store.
+    pub fn exists(&self, workspace: &Path) -> bool {
+        Shadow::exists(&self.base, workspace)
+    }
+
+    /// For one task. Nothing happens until [`Recorder::before`].
+    pub fn recorder(&self, workspace: &Path, session: &str, prompt: &str) -> Recorder {
+        Recorder::new(self.clone(), workspace.to_path_buf(), session, prompt)
+    }
+}
+
+/// A file's saved content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Blob {
+    pub mode: String,
+    pub id: String,
 }
 
 /// The checkpoints of one project.

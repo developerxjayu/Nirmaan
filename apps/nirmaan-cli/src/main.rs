@@ -6,7 +6,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use clap::{Parser, Subcommand};
-use nirmaan_agent::{role_models, tools, Engine, FollowUps, Task};
+use nirmaan_agent::{
+    describe_plan, describe_report, note_undo, role_models, tools, Direction, Engine, FollowUps,
+    Shadow, Task,
+};
 use nirmaan_core::config::{
     config_path, database_path, Config, ProviderConfig, ProviderKind, Service,
 };
@@ -52,6 +55,20 @@ enum Command {
     },
     /// List saved sessions
     Sessions,
+    /// Take back what the last task changed in this project
+    Undo {
+        /// Do not ask first
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Put undone changes back
+    Redo {
+        /// Do not ask first
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Show what the last task changed in this project
+    Diff,
     /// Check for a newer release and show how to update
     Update,
     /// Save API keys, so they need not be in the environment
@@ -253,6 +270,13 @@ async fn main() -> Result<()> {
 
     match command {
         Some(Command::Keys { .. } | Command::Update) => {}
+        Some(Command::Undo { yes }) => {
+            restore(&config, &store, workspace, Direction::Undo, yes).await?
+        }
+        Some(Command::Redo { yes }) => {
+            restore(&config, &store, workspace, Direction::Redo, yes).await?
+        }
+        Some(Command::Diff) => diff(&config, workspace).await?,
         Some(Command::Sessions) => {
             for s in store.sessions("")? {
                 let at = s.workspace.unwrap_or_else(|| "chat".into());
@@ -315,6 +339,74 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// The undo history of the workspace, or why there is none.
+async fn history(config: &Config, workspace: Option<Workspace>) -> Result<Option<Shadow>> {
+    let workspace = workspace.context("there is no workspace; pass --workspace")?;
+    let store = nirmaan_agent::checkpoints(config)
+        .context("undo is turned off ([checkpoints] enabled = false in the settings)")?;
+    if !store.exists(workspace.root()) {
+        println!("No task has changed files here yet.");
+        return Ok(None);
+    }
+    Ok(Some(store.open(workspace.root()).await?))
+}
+
+async fn restore(
+    config: &Config,
+    store: &Store,
+    workspace: Option<Workspace>,
+    direction: Direction,
+    yes: bool,
+) -> Result<()> {
+    let Some(shadow) = history(config, workspace).await? else {
+        return Ok(());
+    };
+    let word = match direction {
+        Direction::Undo => "undo",
+        Direction::Redo => "redo",
+    };
+    let Some(checkpoint) = shadow.next(direction).await? else {
+        println!("Nothing to {word}.");
+        return Ok(());
+    };
+    let plan = shadow.plan(&checkpoint, direction).await?;
+    println!(
+        "{}",
+        printable(&describe_plan(direction, &checkpoint, &plan))
+    );
+    if !yes {
+        let answer = read_line("\nGo ahead? [y]es / [N]o: ".into())
+            .context("there is no terminal to ask on; pass --yes to go ahead")?;
+        if !matches!(answer.as_str(), "y" | "yes") {
+            println!("Nothing was changed.");
+            return Ok(());
+        }
+    }
+    let report = shadow.apply(&checkpoint, direction).await?;
+    println!(
+        "{}",
+        printable(&describe_report(direction, &checkpoint, &report))
+    );
+    let files: Vec<String> = report.done.iter().map(|c| c.path.clone()).collect();
+    // The conversation that made the changes must hear that they moved.
+    if !files.is_empty() && store.session(&checkpoint.session)?.is_some() {
+        note_undo(store, &checkpoint.session, direction, &files)?;
+    }
+    anyhow::ensure!(report.failed.is_empty(), "some files could not be changed");
+    Ok(())
+}
+
+async fn diff(config: &Config, workspace: Option<Workspace>) -> Result<()> {
+    let Some(shadow) = history(config, workspace).await? else {
+        return Ok(());
+    };
+    match shadow.next(Direction::Undo).await? {
+        Some(latest) => print!("{}", printable(&shadow.diff(&latest).await?)),
+        None => println!("There are no changes to show."),
+    }
+    Ok(())
+}
+
 /// What `nirmaan run` was asked to do.
 struct Headless {
     prompt: String,
@@ -357,6 +449,7 @@ async fn headless(
         limits: config.active_limits(),
         retry_base: Duration::from_secs(1),
         roles,
+        checkpoints: nirmaan_agent::checkpoints(&config),
     };
     let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
     let task = Task {
@@ -374,6 +467,7 @@ async fn headless(
             processes: processes.clone(),
             web: Arc::new(Web::new(config.web.clone(), secrets)),
             scratch: None,
+            checkpoint: None,
         },
         follow_ups: FollowUps::default(),
         events,
@@ -381,6 +475,7 @@ async fn headless(
     let running = tokio::spawn(async move { engine.run(task).await });
     // Subagents can work side by side, so their lines are told apart by number.
     let mut agents: Vec<(String, String)> = Vec::new();
+    let mut undo_point = false;
     while let Some(event) = received.recv().await {
         if json {
             println!("{}", serde_json::to_string(&event)?);
@@ -404,7 +499,13 @@ async fn headless(
                 printable(output.lines().next().unwrap_or(""))
             ),
             Event::Retry { reason, .. } => eprintln!("• retrying: {}", printable(&reason)),
-            Event::TaskFinished { summary, .. } => eprintln!("\n{}", printable(&summary)),
+            Event::Checkpoint { .. } => undo_point = true,
+            Event::TaskFinished { summary, .. } => {
+                eprintln!("\n{}", printable(&summary));
+                if undo_point {
+                    eprintln!("`nirmaan diff` shows the changes, `nirmaan undo` takes them back.");
+                }
+            }
             _ => {}
         }
     }

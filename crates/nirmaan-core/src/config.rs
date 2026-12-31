@@ -391,6 +391,27 @@ impl Default for Limits {
     }
 }
 
+/// Undo points taken around each task's changes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CheckpointConfig {
+    pub enabled: bool,
+    /// Larger files are not saved.
+    pub max_file_mb: u64,
+    /// Undo points kept for each project.
+    pub keep: usize,
+}
+
+impl Default for CheckpointConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_file_mb: 10,
+            keep: 100,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -406,6 +427,7 @@ pub struct Config {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agents: BTreeMap<String, String>,
     pub web: WebConfig,
+    pub checkpoints: CheckpointConfig,
     pub models: Vec<ModelConfig>,
 }
 
@@ -420,6 +442,7 @@ impl Default for Config {
             limits: Limits::default(),
             agents: BTreeMap::new(),
             web: WebConfig::default(),
+            checkpoints: CheckpointConfig::default(),
             providers: [Anthropic, Openai, Openrouter, Gemini, Ollama]
                 .into_iter()
                 .map(ProviderConfig::preset)
@@ -515,6 +538,15 @@ pub fn secrets_path() -> PathBuf {
 
 pub fn database_path() -> PathBuf {
     state_dir(dirs::data_dir()).join("nirmaan.db")
+}
+
+/// Where the undo history of every project is kept.
+pub fn checkpoints_path() -> PathBuf {
+    state_dir(dirs::data_dir()).join("checkpoints")
+}
+
+pub fn home_dir() -> Option<PathBuf> {
+    dirs::home_dir()
 }
 
 fn state_dir(platform: Option<PathBuf>) -> PathBuf {

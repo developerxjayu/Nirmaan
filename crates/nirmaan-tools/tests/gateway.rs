@@ -35,6 +35,7 @@ fn context(dir: &std::path::Path, mode: Mode, answer: Approval) -> (ToolContext,
         session: Arc::default(),
         web: Default::default(),
         scratch: None,
+        checkpoint: None,
     };
     (ctx, user)
 }

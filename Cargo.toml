@@ -8,6 +8,7 @@ edition = "2021"
 
 [workspace.dependencies]
 nirmaan-core = { path = "crates/nirmaan-core" }
+nirmaan-checkpoint = { path = "crates/nirmaan-checkpoint" }
 nirmaan-permissions = { path = "crates/nirmaan-permissions" }
 nirmaan-tools = { path = "crates/nirmaan-tools" }
 nirmaan-providers = { path = "crates/nirmaan-providers" }

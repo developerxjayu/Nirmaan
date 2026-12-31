@@ -38,6 +38,7 @@ fn context(dir: &std::path::Path, profile: Profile) -> (ToolContext, Arc<Answers
         processes: Arc::default(),
         web: Default::default(),
         scratch: None,
+        checkpoint: None,
     };
     (ctx, user)
 }

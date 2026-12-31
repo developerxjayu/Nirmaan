@@ -135,6 +135,10 @@ pub enum Event {
     FollowUpAccepted {
         text: String,
     },
+    /// The task's changes were saved as an undo point.
+    Checkpoint {
+        files: usize,
+    },
     TaskFinished {
         outcome: Outcome,
         summary: String,

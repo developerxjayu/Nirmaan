@@ -35,19 +35,22 @@ impl Project {
         std::fs::remove_file(self.root().join(path)).unwrap();
     }
 
+    fn store(&self, settings: Settings) -> Checkpoints {
+        Checkpoints {
+            base: self.base(),
+            home: None,
+            settings,
+        }
+    }
+
     fn recorder(&self, prompt: &str) -> Recorder {
-        Recorder::new(
-            self.base(),
-            self.root(),
-            None,
-            Settings::default(),
-            "session",
-            prompt,
-        )
+        self.store(Settings::default())
+            .recorder(&self.root(), "session", prompt)
     }
 
     async fn shadow(&self) -> Shadow {
-        Shadow::open(&self.base(), &self.root(), None, Settings::default())
+        self.store(Settings::default())
+            .open(&self.root())
             .await
             .unwrap()
     }
@@ -55,10 +58,26 @@ impl Project {
     /// One task whose changes are made by `work`, as a command would.
     async fn task(&self, prompt: &str, work: impl FnOnce(&Self)) -> Option<Checkpoint> {
         let recorder = self.recorder(prompt);
-        recorder.before(&[]).await;
+        self.command(&recorder, work).await;
         assert_eq!(recorder.take_notice().await, None);
-        work(self);
         recorder.finish().await.unwrap()
+    }
+
+    async fn command(&self, recorder: &Recorder, work: impl FnOnce(&Self)) {
+        let step = recorder.before(&[], true).await;
+        work(self);
+        if let Some(step) = step {
+            recorder.after(step).await;
+        }
+    }
+
+    /// A file tool writing `content`.
+    async fn edit(&self, recorder: &Recorder, path: &str, content: &str) {
+        let step = recorder.before(&[self.root().join(path)], false).await;
+        self.write(path, content);
+        if let Some(step) = step {
+            recorder.after(step).await;
+        }
     }
 
     async fn run(&self, direction: Direction) -> Report {
@@ -205,13 +224,11 @@ async fn ignored_files_are_covered_when_a_tool_names_them() {
     p.write("build.log", "old\n");
     p.write("a.txt", "a\n");
     let recorder = p.recorder("edit ignored");
-    // The first change is to another file; the ignored one comes later.
-    recorder.before(&[p.root().join("a.txt")]).await;
-    p.write("a.txt", "b\n");
-    recorder.before(&[p.root().join("local.cfg")]).await;
-    p.write("local.cfg", "agent\n");
+    p.edit(&recorder, "a.txt", "b\n").await;
+    p.edit(&recorder, "local.cfg", "agent\n").await;
     // Changed by a command, so nobody named it.
-    p.write("build.log", "new\n");
+    p.command(&recorder, |p| p.write("build.log", "new\n"))
+        .await;
     let made = recorder.finish().await.unwrap().unwrap();
     assert_eq!(
         paths(&made.files),
@@ -227,12 +244,61 @@ async fn an_ignored_file_a_tool_creates_is_removed_by_undo() {
     let p = Project::new();
     p.write(".gitignore", "*.local\n");
     let recorder = p.recorder("make one");
-    recorder.before(&[p.root().join("settings.local")]).await;
-    p.write("settings.local", "x\n");
+    p.edit(&recorder, "settings.local", "x\n").await;
+    // A later command that rewrites it is followed too.
+    p.command(&recorder, |p| p.write("settings.local", "y\n"))
+        .await;
     let made = recorder.finish().await.unwrap().unwrap();
     assert_eq!(paths(&made.files), [("settings.local", Kind::Added)]);
+    assert!(made.mixed.is_empty(), "{:?}", made.mixed);
     p.run(Direction::Undo).await;
     assert_eq!(p.read("settings.local"), None);
+}
+
+#[tokio::test]
+async fn edits_the_user_makes_while_a_task_runs_are_not_undone() {
+    let p = Project::new();
+    p.write("theirs.txt", "one\n");
+    p.write("shared.txt", "one\n");
+    p.write("after.txt", "one\n");
+    p.write("first.txt", "one\n");
+    let recorder = p.recorder("work alongside");
+    p.edit(&recorder, "shared.txt", "agent\n").await;
+    p.edit(&recorder, "after.txt", "agent\n").await;
+    // The user works while the model is thinking.
+    p.write("theirs.txt", "user\n");
+    p.write("shared.txt", "agent\nuser\n");
+    p.write("first.txt", "user\n");
+    p.edit(&recorder, "shared.txt", "agent\nuser\nagent\n")
+        .await;
+    p.edit(&recorder, "first.txt", "user\nagent\n").await;
+    p.write("after.txt", "agent\nuser\n");
+    p.command(&recorder, |p| p.write("made.txt", "m\n")).await;
+    let made = recorder.finish().await.unwrap().unwrap();
+    assert_eq!(
+        paths(&made.files),
+        [
+            ("after.txt", Kind::Modified),
+            ("first.txt", Kind::Modified),
+            ("made.txt", Kind::Added),
+            ("shared.txt", Kind::Modified),
+        ]
+    );
+    assert_eq!(made.mixed, ["shared.txt"]);
+
+    let report = p.run(Direction::Undo).await;
+    assert_eq!(report.mixed, ["shared.txt"]);
+    assert_eq!(report.kept, ["after.txt"]);
+    // Never touched by the task.
+    assert_eq!(p.read("theirs.txt").as_deref(), Some("user\n"));
+    assert_eq!(
+        p.read("shared.txt").as_deref(),
+        Some("agent\nuser\nagent\n")
+    );
+    assert_eq!(p.read("after.txt").as_deref(), Some("agent\nuser\n"));
+    // Edited by the user before the task got to it, so it goes back to that.
+    assert_eq!(p.read("first.txt").as_deref(), Some("user\n"));
+    assert_eq!(p.read("made.txt"), None);
 }
 
 /// Every object the store holds, as text.
@@ -257,9 +323,8 @@ async fn secrets_are_never_copied() {
     p.write(".env", "TOKEN=hunter2-before\n");
     p.write("key.pem", "PRIVATE-hunter2\n");
     let recorder = p.recorder("touch secrets");
-    recorder.before(&[p.root().join(".env")]).await;
-    p.write(".env", "TOKEN=hunter2-after\n");
-    p.write("a.txt", "a\n");
+    p.edit(&recorder, ".env", "TOKEN=hunter2-after\n").await;
+    p.command(&recorder, |p| p.write("a.txt", "a\n")).await;
     let made = recorder.finish().await.unwrap().unwrap();
     assert_eq!(paths(&made.files), [("a.txt", Kind::Added)]);
     assert!(
@@ -281,11 +346,13 @@ async fn large_files_are_left_out_and_said_so() {
     };
     let big = "x".repeat(200);
     p.write("grows.txt", "small\n");
-    let recorder = Recorder::new(p.base(), p.root(), None, small, "s", "make big files");
-    recorder.before(&[]).await;
-    p.write("big.bin", &big);
-    p.write("grows.txt", &big);
-    p.write("ok.txt", "ok\n");
+    let recorder = p.store(small).recorder(&p.root(), "s", "make big files");
+    p.command(&recorder, |p| {
+        p.write("big.bin", &big);
+        p.write("grows.txt", &big);
+        p.write("ok.txt", "ok\n");
+    })
+    .await;
     let made = recorder.finish().await.unwrap().unwrap();
     assert_eq!(paths(&made.files), [("ok.txt", Kind::Added)]);
     assert_eq!(
@@ -413,9 +480,8 @@ async fn only_the_latest_are_kept() {
         ..Settings::default()
     };
     for i in 1..=4 {
-        let recorder = Recorder::new(p.base(), p.root(), None, two, "s", &format!("t{i}"));
-        recorder.before(&[]).await;
-        p.write("n.txt", &format!("{i}\n"));
+        let recorder = p.store(two).recorder(&p.root(), "s", &format!("t{i}"));
+        p.edit(&recorder, "n.txt", &format!("{i}\n")).await;
         recorder.finish().await.unwrap().unwrap();
     }
     let kept: Vec<String> = p
@@ -436,15 +502,13 @@ async fn the_home_folder_is_refused() {
     let root = p.root();
     let refused = Shadow::open(&p.base(), &root, Some(&root), Settings::default()).await;
     assert!(matches!(refused, Err(Error::Unsupported(_))));
-    let recorder = Recorder::new(
-        p.base(),
-        root.clone(),
-        Some(root),
-        Settings::default(),
-        "s",
-        "p",
-    );
-    recorder.before(&[]).await;
+    let store = Checkpoints {
+        base: p.base(),
+        home: Some(root.clone()),
+        settings: Settings::default(),
+    };
+    let recorder = store.recorder(&root, "s", "p");
+    assert!(recorder.before(&[], true).await.is_none());
     assert!(recorder.take_notice().await.unwrap().contains("home"));
     assert!(recorder.finish().await.unwrap().is_none());
 }

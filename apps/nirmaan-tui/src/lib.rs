@@ -3,6 +3,7 @@
 mod app;
 mod commands;
 mod text;
+mod undo;
 mod view;
 mod web;
 

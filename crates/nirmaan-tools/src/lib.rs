@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+pub use nirmaan_checkpoint::{Checkpoints, Recorder, Step};
 use nirmaan_core::{Approval, Interactor, Mode, PlanStep, Profile, Question, ToolSpec};
 use nirmaan_permissions::{Action, Decision, Policy, Resolved, Workspace};
 pub use nirmaan_web::Web;
@@ -81,6 +82,8 @@ pub struct ToolContext {
     pub web: Arc<Web>,
     /// Where this session's long outputs are saved. Readable without asking.
     pub scratch: Option<PathBuf>,
+    /// Saves the project before this task first changes it.
+    pub checkpoint: Option<Arc<Recorder>>,
 }
 
 impl ToolContext {
@@ -265,8 +268,9 @@ impl Registry {
             profile: ctx.profile,
             has_workspace: ctx.workspace.is_some(),
         };
-        for action in tool.actions(&input, ctx)? {
-            match policy.decide(&action) {
+        let actions = tool.actions(&input, ctx)?;
+        for action in &actions {
+            match policy.decide(action) {
                 Decision::Allow => {}
                 Decision::Deny(reason) => return Err(ToolError::Denied(reason)),
                 Decision::Ask => {
@@ -306,8 +310,17 @@ impl Registry {
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
+        let step = match &ctx.checkpoint {
+            Some(checkpoint) => note_before(checkpoint, &actions, ctx).await?,
+            None => None,
+        };
         let spills = tool.spills();
-        let mut output = tool.run(input, ctx).await.map_err(|error| match error {
+        let result = tool.run(input, ctx).await;
+        // A call that failed or was stopped may still have changed files.
+        if let (Some(checkpoint), Some(step)) = (&ctx.checkpoint, step) {
+            checkpoint.after(step).await;
+        }
+        let mut output = result.map_err(|error| match error {
             // A server's error message can repeat the key it was given.
             ToolError::Failed(message) => ToolError::Failed(ctx.redact(message)),
             other => other,
@@ -327,6 +340,30 @@ impl Registry {
             change.diff = truncate(ctx.redact(std::mem::take(&mut change.diff)), 12_000);
         }
         Ok(output)
+    }
+}
+
+/// Before a call that may change files, note how things stand for undo.
+async fn note_before(
+    checkpoint: &Recorder,
+    actions: &[Action],
+    ctx: &ToolContext,
+) -> Result<Option<Step>, ToolError> {
+    let mut files = Vec::new();
+    let mut command = false;
+    for action in actions {
+        match action {
+            Action::Write { path, .. } | Action::Delete { path, .. } => files.push(path.clone()),
+            Action::Command { .. } => command = true,
+            _ => {}
+        }
+    }
+    if files.is_empty() && !command {
+        return Ok(None);
+    }
+    tokio::select! {
+        _ = ctx.cancel.cancelled() => Err(ToolError::Cancelled),
+        step = checkpoint.before(&files, command) => Ok(step),
     }
 }
 

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use nirmaan_agent::{tools, Engine, FollowUps, RoleModel, Task};
+use nirmaan_agent::{tools, Checkpoints, Engine, FollowUps, RoleModel, Task};
 use nirmaan_core::config::Limits;
 use nirmaan_core::{
     Approval, Block, Event, Interactor, Message, Mode, Outcome, Profile, Question, Role, ToolSpec,
@@ -138,6 +138,8 @@ pub struct Setup {
     pub user: Arc<Yes>,
     pub processes: Arc<Processes>,
     pub web: Arc<Web>,
+    /// Set to save undo points.
+    pub checkpoints: Option<Checkpoints>,
 }
 
 impl Setup {
@@ -157,6 +159,7 @@ impl Setup {
             user: Arc::default(),
             processes: Arc::default(),
             web: Arc::default(),
+            checkpoints: None,
         }
     }
 
@@ -173,6 +176,7 @@ impl Setup {
             store: self.store.clone(),
             limits: self.limits.clone(),
             retry_base: Duration::from_millis(1),
+            checkpoints: self.checkpoints.clone(),
         };
         let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
         let outcome = engine
@@ -191,6 +195,7 @@ impl Setup {
                     processes: self.processes.clone(),
                     web: self.web.clone(),
                     scratch: None,
+                    checkpoint: None,
                 },
                 follow_ups: self.follow_ups.clone(),
                 events,

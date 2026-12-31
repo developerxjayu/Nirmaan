@@ -76,6 +76,7 @@ fn context(
         processes: Default::default(),
         web: Arc::new(Web::new(config, Arc::new(secrets))),
         scratch: Some(dir.join("scratch")),
+        checkpoint: None,
     };
     (ctx, user)
 }

@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 nirmaan-core.workspace = true
+nirmaan-checkpoint.workspace = true
 nirmaan-permissions.workspace = true
 nirmaan-providers.workspace = true
 nirmaan-store.workspace = true

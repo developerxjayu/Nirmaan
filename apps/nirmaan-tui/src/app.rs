@@ -5,7 +5,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use nirmaan_agent::{context_report, role_models, tools, Engine, FollowUps, Task};
+use nirmaan_agent::{
+    context_report, role_models, tools, Checkpoint, Checkpoints, Direction, Engine, FollowUps,
+    Report, Task,
+};
 use nirmaan_core::config::Config;
 use nirmaan_core::secrets::Secrets;
 use nirmaan_core::{Approval, Event, Interactor, Outcome, Question, StepStatus};
@@ -43,6 +46,12 @@ pub enum Request {
     Models(String, Result<Vec<ModelInfo>, String>),
     /// Something that finished in the background to tell the user.
     Notice(String),
+    /// A menu built in the background.
+    Menu(Box<Menu>),
+    /// A title and a unified diff to show.
+    Diff(String, String),
+    /// How an undo or redo went.
+    Restored(Direction, Result<Box<(Checkpoint, Report)>, String>),
 }
 
 struct Bridge(UnboundedSender<Request>);
@@ -111,6 +120,7 @@ pub enum Entry {
     Assistant(String),
     Card(Card),
     Notice(String),
+    Diff { title: String, text: String },
 }
 
 /// An expandable line: a card header, or one of its items.
@@ -146,6 +156,10 @@ pub struct App {
     slash_dismissed: bool,
     pub follow_ups: FollowUps,
     pub running: Option<Running>,
+    /// An undo or redo is moving files.
+    pub(crate) restoring: bool,
+    /// Files in the undo point the running task saved.
+    saved_point: Option<usize>,
     /// Approvals and file records for the open session.
     state: Arc<SessionState>,
     /// Background processes, which belong to no one session.
@@ -195,6 +209,8 @@ impl App {
             slash_dismissed: false,
             follow_ups: FollowUps::default(),
             running: None,
+            restoring: false,
+            saved_point: None,
             state: Arc::default(),
             processes: Arc::default(),
             secrets: options.secrets,
@@ -303,6 +319,10 @@ impl App {
     // ---- running --------------------------------------------------------
 
     pub fn submit(&mut self, prompt: String) {
+        if self.restoring {
+            self.notice("Wait a moment: files are being restored.");
+            return self.set_input(&prompt);
+        }
         if self.running.is_some() {
             self.follow_ups.lock().expect("queue").push_back(prompt);
             return;
@@ -348,6 +368,7 @@ impl App {
             limits: self.config.active_limits(),
             retry_base: Duration::from_secs(1),
             roles,
+            checkpoints: self.checkpoints(),
         };
         let task = Task {
             session,
@@ -377,6 +398,11 @@ impl App {
         Arc::new(Web::new(self.config.web.clone(), self.secrets.clone()))
     }
 
+    /// Where undo points go, unless they are turned off.
+    pub(crate) fn checkpoints(&self) -> Option<Checkpoints> {
+        nirmaan_agent::checkpoints(&self.config)
+    }
+
     fn tool_context(&self, cancel: CancellationToken) -> ToolContext {
         ToolContext {
             workspace: self.workspace.clone(),
@@ -390,6 +416,7 @@ impl App {
             processes: self.processes.clone(),
             web: self.web(),
             scratch: None,
+            checkpoint: None,
         }
     }
 
@@ -714,6 +741,11 @@ impl App {
                 window,
                 ..
             } => self.usage = Some((context_tokens, window)),
+            Event::Checkpoint { files } => {
+                if live {
+                    self.saved_point = Some(files);
+                }
+            }
             Event::FollowUpAccepted { text } => {
                 self.demote_held();
                 self.item(format!("Your follow-up: {text}"), State::Note, text, None);
@@ -727,6 +759,9 @@ impl App {
                 }
                 self.settle(outcome);
                 self.notice(summary);
+                if self.saved_point.take().is_some() {
+                    self.notice("/diff shows the changes · /undo takes them back");
+                }
                 if live {
                     self.running = None;
                     self.overlays
@@ -753,6 +788,17 @@ impl App {
                     .push(Overlay::Approval(action, Some(reply), 0));
             }
             Request::Notice(text) => self.notice(text),
+            Request::Menu(menu) => {
+                // Not over a question the agent is waiting on.
+                if self.running.is_none() && self.overlays.is_empty() {
+                    self.overlays.push(Overlay::Menu(*menu));
+                }
+            }
+            Request::Diff(title, text) => {
+                self.scroll = 0;
+                self.entries.push(Entry::Diff { title, text });
+            }
+            Request::Restored(direction, done) => self.restored(direction, done),
             Request::Ask(question, reply) => {
                 self.guard = Some(Instant::now());
                 self.overlays

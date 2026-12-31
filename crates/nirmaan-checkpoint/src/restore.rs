@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::record::{names, Meta};
-use crate::{Error, FileChange, Kind, Shadow};
+use crate::{Blob, Error, FileChange, Kind, Shadow};
 
 /// What one task changed.
 #[derive(Debug, Clone)]
@@ -17,6 +17,8 @@ pub struct Checkpoint {
     /// Seconds since 1970.
     pub time: u64,
     pub files: Vec<FileChange>,
+    /// Files someone else also changed while the task ran. Undo keeps them.
+    pub mixed: Vec<String>,
     /// What undo will not bring back, and why.
     pub uncovered: Vec<String>,
     before: String,
@@ -38,6 +40,8 @@ pub struct Plan {
     pub changes: Vec<FileChange>,
     /// Files left alone because they were changed after the task.
     pub kept: Vec<String>,
+    /// Files left alone because someone else changed them during the task.
+    pub mixed: Vec<String>,
 }
 
 /// What an undo or redo did.
@@ -45,6 +49,7 @@ pub struct Plan {
 pub struct Report {
     pub done: Vec<FileChange>,
     pub kept: Vec<String>,
+    pub mixed: Vec<String>,
     pub failed: Vec<String>,
 }
 
@@ -57,12 +62,6 @@ impl Ref {
     pub fn id(&self) -> &str {
         self.name.rsplit('/').next().unwrap_or_default()
     }
-}
-
-#[derive(Clone)]
-struct Blob {
-    mode: String,
-    id: String,
 }
 
 struct Step {
@@ -230,6 +229,7 @@ impl Shadow {
                     prompt: meta.prompt,
                     time: meta.time,
                     files: meta.files,
+                    mixed: meta.mixed,
                     uncovered: meta.uncovered,
                     before: (*before).into(),
                     after: r.commit.clone(),
@@ -339,7 +339,7 @@ impl Shadow {
         &self,
         checkpoint: &Checkpoint,
         direction: Direction,
-    ) -> Result<(Vec<Step>, Vec<String>), Error> {
+    ) -> Result<(Vec<Step>, Plan), Error> {
         let (from, to) = match direction {
             Direction::Undo => (&checkpoint.after, &checkpoint.before),
             Direction::Redo => (&checkpoint.before, &checkpoint.after),
@@ -349,15 +349,19 @@ impl Shadow {
         let paths: Vec<&str> = checkpoint.files.iter().map(|f| f.path.as_str()).collect();
         let current = self.on_disk(&paths).await?;
         let mut steps = Vec::new();
-        let mut kept = Vec::new();
+        let mut left = Plan::default();
         for path in paths {
             let now = current.get(path);
             let wanted = target.get(path);
             if now == wanted.map(|b| &b.id) {
                 continue;
             }
+            if checkpoint.mixed.iter().any(|m| m == path) {
+                left.mixed.push(path.to_string());
+                continue;
+            }
             if now != expected.get(path).map(|b| &b.id) || within(self.root(), path).is_none() {
-                kept.push(path.to_string());
+                left.kept.push(path.to_string());
                 continue;
             }
             let kind = match (now, wanted) {
@@ -371,22 +375,20 @@ impl Shadow {
                 kind,
             });
         }
-        Ok((steps, kept))
+        Ok((steps, left))
     }
 
     /// What [`Self::apply`] would do now, without doing it.
     pub async fn plan(&self, checkpoint: &Checkpoint, direction: Direction) -> Result<Plan, Error> {
-        let (steps, kept) = self.steps(checkpoint, direction).await?;
-        Ok(Plan {
-            changes: steps
-                .into_iter()
-                .map(|s| FileChange {
-                    path: s.path,
-                    kind: s.kind,
-                })
-                .collect(),
-            kept,
-        })
+        let (steps, mut plan) = self.steps(checkpoint, direction).await?;
+        plan.changes = steps
+            .into_iter()
+            .map(|s| FileChange {
+                path: s.path,
+                kind: s.kind,
+            })
+            .collect();
+        Ok(plan)
     }
 
     /// Put the files back. Files changed since the task are not touched.
@@ -396,9 +398,10 @@ impl Shadow {
         direction: Direction,
     ) -> Result<Report, Error> {
         // Judged again now: things may have changed while the user decided.
-        let (steps, kept) = self.steps(checkpoint, direction).await?;
+        let (steps, left) = self.steps(checkpoint, direction).await?;
         let mut report = Report {
-            kept,
+            kept: left.kept,
+            mixed: left.mixed,
             ..Report::default()
         };
         let wanted: String = steps

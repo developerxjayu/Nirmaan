@@ -250,6 +250,33 @@ fn card_rows(app: &App, index: usize, card: &Card, total: usize, rows: &mut Vec<
     }
 }
 
+fn diff_rows(title: &str, text: &str, total: usize, rows: &mut Vec<Row>) {
+    const MOST: usize = 400;
+    rows.push((Line::default(), None));
+    rows.push((Line::styled(fit(title, total), bold()), None));
+    let lines = wrap(text.trim_end(), total);
+    let hidden = lines.len().saturating_sub(MOST);
+    for line in lines.into_iter().take(MOST) {
+        let style = if line.starts_with("diff --git") {
+            bold()
+        } else if line.starts_with("+++") || line.starts_with("---") {
+            dim()
+        } else if line.starts_with('+') {
+            Style::new().fg(Color::Green)
+        } else if line.starts_with('-') {
+            Style::new().fg(Color::Red)
+        } else if line.starts_with("@@") {
+            Style::new().fg(Color::Cyan)
+        } else {
+            dim()
+        };
+        rows.push((Line::styled(line, style), None));
+    }
+    if hidden > 0 {
+        rows.push((Line::styled(format!("… {hidden} more lines"), dim()), None));
+    }
+}
+
 fn transcript(app: &App, total: usize) -> Vec<Row> {
     let mut rows: Vec<Row> = Vec::new();
     if app.entries.is_empty() {
@@ -275,6 +302,7 @@ fn transcript(app: &App, total: usize) -> Vec<Row> {
                 }
             }
             Entry::Card(card) => card_rows(app, index, card, total, &mut rows),
+            Entry::Diff { title, text } => diff_rows(title, text, total, &mut rows),
         }
     }
     if app.running.is_some() && !app.live.is_empty() {
@@ -307,7 +335,14 @@ fn overlay_lines(app: &App, overlay: &Overlay, total: usize) -> (Vec<Line<'stati
                 .map(|(l, h, _)| (l.clone(), h.clone()))
                 .collect();
             let (body, start) = table(&rows, Some(menu.selected), true, total);
-            let mut head = heading(&menu.title);
+            // A question may be followed by the details it is about.
+            let (question, details) = menu.title.split_once('\n').unwrap_or((&menu.title, ""));
+            let mut head = heading(question);
+            if !details.is_empty() {
+                head.pop();
+                head.extend(wrap(details, total).into_iter().map(Line::raw));
+                head.push(Line::default());
+            }
             if !menu.filter.is_empty() {
                 head.push(Line::styled(format!("filter: {}", menu.filter), dim()));
             }

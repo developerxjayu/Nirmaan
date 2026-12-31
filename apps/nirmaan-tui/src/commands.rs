@@ -2,6 +2,7 @@
 
 use std::time::Instant;
 
+use nirmaan_agent::Direction;
 use nirmaan_core::config::{ModelConfig, ProviderConfig, ProviderKind, Service, ThinkingStyle};
 use nirmaan_core::{Approval, Mode, Profile, Question};
 use nirmaan_permissions::Workspace;
@@ -23,6 +24,9 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/session", "New, rename, delete, clear or export"),
     ("/new", "Start a new session"),
     ("/workspace", "Select the project directory"),
+    ("/undo", "Take back what the last task changed"),
+    ("/redo", "Put undone changes back"),
+    ("/diff", "Show what the last task changed"),
     ("/memory", "Inspect and delete project notes"),
     ("/context", "Show where the context window goes"),
     ("/compact", "Summarise older turns now; add what to keep"),
@@ -78,6 +82,7 @@ pub enum Act {
     ProcessOutput(u32),
     ProcessStop(u32),
     ProcessRestart(u32),
+    Restore(Direction, String),
     WebToggle,
     WebSearchChoice,
     WebFetchMethod,
@@ -501,6 +506,9 @@ pub fn run(app: &mut App, line: &str) {
         }
         "/agent-config" => config_menu(app),
         "/web-search" => web::web_menu(app),
+        "/undo" => return app.preview_undo(Direction::Undo),
+        "/redo" => return app.preview_undo(Direction::Redo),
+        "/diff" => return app.show_diff(line[name.len()..].trim()),
         "/queue" => {
             let queued: Vec<String> = app
                 .follow_ups
@@ -593,6 +601,10 @@ fn doctor(app: &mut App) {
     } else {
         text.push_str("Web tools: off\n");
     }
+    text.push_str(&format!(
+        "Undo: {}\n",
+        nirmaan_agent::undo_status(&app.config)
+    ));
     app.notice(text);
 }
 
@@ -614,6 +626,7 @@ fn set_model(app: &mut App, key: String) {
 fn choose(app: &mut App, act: Act) {
     match act {
         Act::Cancel => {}
+        Act::Restore(direction, id) => app.restore_files(direction, id),
         Act::Mode(mode) => {
             app.config.mode = mode;
             app.save_config();

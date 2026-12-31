@@ -123,19 +123,6 @@ impl Git {
         finish(command, input).await
     }
 
-    /// Which of these NUL-separated names the project's rules ignore. Its own
-    /// method because `check-ignore` refuses the literal-names setting.
-    pub async fn ignored(&self, index: &Path, names: &[u8]) -> Result<Vec<u8>, Error> {
-        let args = ["check-ignore", "--no-index", "-z", "--stdin"];
-        let mut command = self.in_project(Some(index), &args);
-        command.env_remove("GIT_LITERAL_PATHSPECS");
-        match finish(command, Some(names)).await {
-            // Git exits with 1 and says nothing when none are ignored.
-            Err(Error::Git(message)) if message.is_empty() => Ok(Vec::new()),
-            other => other,
-        }
-    }
-
     fn in_project(&self, index: Option<&Path>, args: &[&str]) -> Command {
         let mut command = command();
         let index = index.map_or_else(|| self.dir.join("index"), Path::to_path_buf);

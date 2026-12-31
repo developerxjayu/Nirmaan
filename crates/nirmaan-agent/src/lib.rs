@@ -5,6 +5,7 @@ mod context;
 mod delegate;
 mod memory;
 mod prompt;
+mod undo;
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -25,6 +26,10 @@ use tokio::sync::Semaphore;
 pub use context::report as context_report;
 pub use delegate::{role_models, RoleModel, ROLES};
 pub use memory::Remember;
+pub use nirmaan_checkpoint::{
+    Checkpoint, Checkpoints, Direction, FileChange, Kind, Plan, Report, Shadow,
+};
+pub use undo::{checkpoints, describe_plan, describe_report, note_undo, undo_status};
 
 /// Messages typed while the agent is working.
 pub type FollowUps = Arc<Mutex<VecDeque<String>>>;
@@ -45,6 +50,8 @@ pub struct Engine {
     pub retry_base: Duration,
     /// Models for particular subagent roles; other roles use the main one.
     pub roles: HashMap<String, RoleModel>,
+    /// Where each task's changes are saved for undo. `None` turns that off.
+    pub checkpoints: Option<Checkpoints>,
 }
 
 /// The built-in tools plus project memory.
@@ -84,6 +91,8 @@ enum Stop {
 #[derive(Default)]
 struct Evidence {
     changed: BTreeSet<String>,
+    /// Files a command changed, found by comparing the project around it.
+    by_commands: BTreeSet<String>,
     /// Commands run since the last file change, and whether each exited 0.
     checks: Vec<(String, bool)>,
 }
@@ -104,9 +113,11 @@ impl Evidence {
 
     fn summary(&self) -> String {
         if self.changed.is_empty() {
-            return "No files were changed.".into();
+            return match self.by_commands.is_empty() {
+                true => "No files were changed.".into(),
+                false => format!("Files changed by commands: {}.", listed(&self.by_commands)),
+            };
         }
-        let files: Vec<&str> = self.changed.iter().map(String::as_str).collect();
         let checks = if self.checks.is_empty() {
             "No build or test was run after the last change, so it is unverified.".into()
         } else {
@@ -117,8 +128,24 @@ impl Evidence {
                 .collect();
             format!("After the last change: {}.", list.join(", "))
         };
-        format!("Files changed: {}. {checks}", files.join(", "))
+        let also = match self.by_commands.is_empty() {
+            true => String::new(),
+            false => format!(" Commands also changed: {}.", listed(&self.by_commands)),
+        };
+        format!("Files changed: {}. {checks}{also}", listed(&self.changed))
     }
+}
+
+/// Names joined for a sentence, shortened when there are many.
+fn listed(files: &BTreeSet<String>) -> String {
+    const MOST: usize = 8;
+    let mut text: Vec<&str> = files.iter().take(MOST).map(String::as_str).collect();
+    let more = files.len().saturating_sub(MOST);
+    let tail = format!("{more} more");
+    if more > 0 {
+        text.push(&tail);
+    }
+    text.join(", ")
 }
 
 /// Commands that only look. Running one proves nothing about a change.
@@ -221,18 +248,67 @@ impl Engine {
     }
 
     pub async fn run(&self, task: Task) -> Outcome {
-        let (run, prompt) = self.start(task);
+        let (mut run, prompt) = self.start(task);
+        if let (Some(checkpoints), Some(workspace), Some(session)) =
+            (&self.checkpoints, &run.ctx.workspace, &run.session)
+        {
+            let recorder = checkpoints.recorder(workspace.root(), session, &prompt);
+            run.ctx.checkpoint = Some(Arc::new(recorder));
+        }
         let mut progress = Progress::default();
         let (outcome, reason) = match self.drive(&run, &prompt, &mut progress).await {
             Ok((outcome, reason)) => (outcome, reason),
             Err(Stop::Cancelled) => (Outcome::Cancelled, "Interrupted by you.".into()),
             Err(Stop::Failed(error)) => (Outcome::Failed, error),
         };
+        self.keep_undo_point(&run, &mut progress.evidence).await;
         let summary = format!("{reason} {}", progress.evidence.summary())
             .trim()
             .to_string();
         self.emit(&run, Event::TaskFinished { outcome, summary });
         outcome
+    }
+
+    /// Save what the task changed as an undo point, and count what commands
+    /// changed, which no tool reported.
+    async fn keep_undo_point(&self, run: &Run, evidence: &mut Evidence) {
+        let Some(recorder) = &run.ctx.checkpoint else {
+            return;
+        };
+        let saved = recorder.finish().await;
+        self.undo_notice(run).await;
+        match saved {
+            Ok(Some(checkpoint)) => {
+                if let Some(workspace) = &run.ctx.workspace {
+                    // Tools name files as the model wrote them.
+                    let reported: BTreeSet<_> = evidence
+                        .changed
+                        .iter()
+                        .filter_map(|path| workspace.resolve(path).ok())
+                        .map(|resolved| resolved.path)
+                        .collect();
+                    evidence.by_commands = checkpoint
+                        .files
+                        .iter()
+                        .filter(|f| !reported.contains(&workspace.root().join(&f.path)))
+                        .map(|f| f.path.clone())
+                        .collect();
+                }
+                let files = checkpoint.files.len();
+                self.emit(run, Event::Checkpoint { files });
+            }
+            Ok(None) => {}
+            Err(error) => self.status(run, &format!("Could not save an undo point: {error}.")),
+        }
+    }
+
+    /// Say once if undo stopped working.
+    async fn undo_notice(&self, run: &Run) {
+        if let Some(recorder) = &run.ctx.checkpoint {
+            if let Some(notice) = recorder.take_notice().await {
+                self.status(run, &notice);
+            }
+        }
     }
 
     /// Compact a session now, without running a task. The prompt says what to
@@ -635,6 +711,7 @@ impl Engine {
                 .await
                 .map(Ok)
         };
+        self.undo_notice(run).await;
         let finished = match outcome {
             Ok(Ok(out)) => Finished {
                 content: out.content,

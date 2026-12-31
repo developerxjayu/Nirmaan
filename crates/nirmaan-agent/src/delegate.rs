@@ -293,6 +293,8 @@ impl Engine {
                 limits,
                 retry_base: self.retry_base,
                 roles: Default::default(),
+                // The parent's recorder, shared through the context, covers it.
+                checkpoints: None,
             };
             let run = Run {
                 session: None,
