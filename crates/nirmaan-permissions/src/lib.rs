@@ -30,6 +30,23 @@ pub enum Action {
         to: PathBuf,
         inside: bool,
     },
+    /// A change to the project's git repository.
+    Git {
+        what: String,
+    },
+    /// Uncommitted changes thrown away.
+    Discard {
+        what: String,
+    },
+    /// Something sent where others can see it: a push, a pull request, a
+    /// comment.
+    Publish {
+        what: String,
+    },
+    /// Reading from the user's GitHub account.
+    GitHub {
+        what: String,
+    },
     /// `background` keeps it running after the task.
     Command {
         command: String,
@@ -67,6 +84,10 @@ impl Action {
             Self::Move { from, to, inside } => {
                 format!("Move {} to {}{}", from.display(), to.display(), at(inside))
             }
+            Self::Git { what }
+            | Self::Discard { what }
+            | Self::Publish { what }
+            | Self::GitHub { what } => what.clone(),
             Self::Command {
                 command,
                 background: false,
@@ -89,6 +110,13 @@ impl Action {
     }
 
     /// What "allow for this session" covers.
+    /// Whether a yes may cover later requests like this one. What others will
+    /// see, and what throws work away, is asked about every time: two pushes
+    /// can read the same and send different things.
+    pub fn rememberable(&self) -> bool {
+        !matches!(self, Self::Publish { .. } | Self::Discard { .. })
+    }
+
     pub fn approval_key(&self) -> String {
         match self {
             // Ordinary workspace writes share one grant; anything riskier is per path.
@@ -106,6 +134,8 @@ impl Action {
                 "write:workspace".into()
             }
             Self::Memory { .. } => "memory".into(),
+            Self::Git { .. } => "git".into(),
+            Self::GitHub { .. } => "github:read".into(),
             Self::Search { .. } => "web:search".into(),
             Self::Fetch { site, .. } => format!("web:fetch:{site}"),
             other => other.describe(),
@@ -131,7 +161,10 @@ impl Policy {
     pub fn decide(&self, action: &Action) -> Decision {
         use Decision::*;
         // Looking things up needs no project and changes nothing in one.
-        let web = matches!(action, Action::Search { .. } | Action::Fetch { .. });
+        let web = matches!(
+            action,
+            Action::Search { .. } | Action::Fetch { .. } | Action::GitHub { .. }
+        );
         if !self.has_workspace && !web {
             return Deny("there is no active workspace, so only chat is available".into());
         }
@@ -162,6 +195,8 @@ impl Policy {
                     ..
                 },
             ) => false,
+            // Others see it and it cannot be taken back, so a person decides.
+            (_, Action::Publish { .. }) => false,
             (Profile::Unrestricted, _) => true,
             (_, Action::Read { path, inside }) => *inside && !is_sensitive(path),
             (Profile::Ask, _) => false,
@@ -189,6 +224,10 @@ impl Policy {
             // whoever owns it, and could carry data there.
             (Profile::Balanced, Action::Search { .. }) => true,
             (Profile::Balanced, Action::Fetch { .. }) => false,
+            // Reading what the user's own account can already see.
+            (Profile::Balanced, Action::GitHub { .. }) => true,
+            // A commit is made in the user's name; discarding loses work.
+            (Profile::Balanced, Action::Git { .. } | Action::Discard { .. }) => false,
         };
         if allow {
             Allow
@@ -437,6 +476,43 @@ mod tests {
             plan.decide(&rename("/w/a", "/w/b")),
             Decision::Deny(_)
         ));
+    }
+
+    #[test]
+    fn publishing_always_asks_and_read_only_modes_refuse_changes() {
+        let publish = Action::Publish {
+            what: "Push".into(),
+        };
+        let commit = Action::Git {
+            what: "Commit".into(),
+        };
+        let discard = Action::Discard {
+            what: "Discard".into(),
+        };
+        let read = Action::GitHub {
+            what: "Read".into(),
+        };
+        for profile in [Profile::Ask, Profile::Balanced, Profile::Unrestricted] {
+            assert_eq!(policy(Mode::Build, profile).decide(&publish), Decision::Ask);
+        }
+        assert_eq!(
+            policy(Mode::Build, Profile::Balanced).decide(&commit),
+            Decision::Ask
+        );
+        assert_eq!(
+            policy(Mode::Build, Profile::Unrestricted).decide(&discard),
+            Decision::Allow
+        );
+        assert_eq!(
+            policy(Mode::Plan, Profile::Balanced).decide(&read),
+            Decision::Allow
+        );
+        for action in [&publish, &commit, &discard] {
+            assert!(matches!(
+                policy(Mode::Plan, Profile::Unrestricted).decide(action),
+                Decision::Deny(_)
+            ));
+        }
     }
 
     #[test]

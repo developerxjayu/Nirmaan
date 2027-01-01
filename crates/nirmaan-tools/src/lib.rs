@@ -4,9 +4,12 @@
 //! the same permission checks.
 
 mod fs;
+pub mod git;
+pub mod github;
 mod matching;
 mod patch;
 pub mod process;
+mod secrets;
 mod session;
 mod shell;
 mod user;
@@ -208,6 +211,10 @@ impl Registry {
         registry.add(fs::EditFile);
         registry.add(fs::DeleteFile);
         registry.add(patch::ApplyPatch);
+        registry.add(git::Git);
+        registry.add(git::GitWrite);
+        registry.add(github::GitHub);
+        registry.add(github::GitHubWrite);
         registry.add(shell::RunCommand);
         registry.add(process::ProcessTool);
         registry.add(web::WebSearch);
@@ -297,12 +304,19 @@ impl Registry {
                         continue;
                     }
                     let description = action.describe();
+                    let ask = async {
+                        match action.rememberable() {
+                            true => ctx.interactor.approve(&description).await,
+                            false => ctx.interactor.approve_this_time(&description).await,
+                        }
+                    };
                     let answer = tokio::select! {
                         _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
-                        answer = ctx.interactor.approve(&description) => answer,
+                        answer = ask => answer,
                     };
                     match answer {
                         Approval::Once => {}
+                        Approval::Session if !action.rememberable() => {}
                         Approval::Session => {
                             let mut approvals = ctx.session.approvals.lock().expect("approvals");
                             approvals.insert(key);

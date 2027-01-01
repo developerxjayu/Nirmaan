@@ -19,13 +19,33 @@ file it reads. So limits are enforced in code, not only in the prompt.
 | Delete | prompt | prompt | yes (credential files outside: prompt) |
 | Rename | prompt | yes (prompt if either name is `.git`, `.nirmaan`, a credential file or outside) | yes (credential files outside: prompt) |
 | Command | prompt | small read-only list, else prompt | yes |
+| Look at the repository (`git`) | yes | yes | yes |
+| Stage, commit, branch, switch | prompt | prompt | yes |
+| Discard uncommitted changes | prompt, every time | prompt, every time | yes |
+| Push, or post to GitHub | prompt, every time | prompt, every time | prompt, every time |
+| Read from GitHub | prompt | yes | yes |
 | Web search | prompt | yes | yes |
 | Fetch a page | prompt | prompt (per site) | yes |
 | Fetch from your private network | prompt | prompt | prompt |
 
 Always: no workspace means no file or command access; `chat` and `plan` are
-read-only; a few obviously destructive commands are refused. Searching and
-reading pages change nothing, so they work in every mode.
+read-only; a few obviously destructive commands are refused. Searching, reading
+pages and reading GitHub change nothing, so they work in every mode.
+
+"Every time" means the answer is never remembered: the dialog offers only Allow
+or Deny. What a push or a post would send is shown first.
+
+## Git and GitHub
+
+- The git tools cannot force a push, skip hooks, rewrite history or delete a
+  branch. Looking at a repository runs no hooks.
+- Commit and push look for credential files and common key formats and refuse.
+  This is pattern matching and **will miss some secrets**; review what you push.
+- The token stays with `gh`. Nirmaan runs `gh auth token` only to learn whether
+  you are signed in, and discards what it prints.
+- A shell command is a different path with none of these checks: `git push` run
+  as a command is treated as any command, which `unrestricted` does not ask
+  about.
 
 ## Web access
 
@@ -56,8 +76,11 @@ off; deleting the folder removes all copies.
 - A command can read or change anything your user can, including files the file
   tools would guard. Approving a command trusts all of it.
 - The destructive-command check is a tripwire, easy to evade, and Unix-oriented.
-- Allowed `git status`/`diff`/`log` can run programs named in the repository's
-  own git config. Be careful with directories you did not clone yourself.
+- A repository's own git config can name programs. The git tools switch off the
+  file monitor, signature checks, external diffs and text converters, but a
+  content filter still runs, as it would in your terminal; `git status`, `diff`
+  and `log` run as shell commands have none of these precautions. Be careful
+  with directories you did not clone yourself.
 - A path is checked, then used; a link swapped in between is not detected.
 - Credential files are recognised by name only.
 - Only `*_API_KEY` and configured key variables are hidden from commands. Other

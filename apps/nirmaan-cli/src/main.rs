@@ -197,20 +197,28 @@ fn printable(text: &str) -> String {
         .collect()
 }
 
+async fn answer_to(action: &str, choices: &str) -> Option<String> {
+    let question = format!("\n{}\nAllow? {choices}: ", printable(action));
+    tokio::task::spawn_blocking(move || read_line(question))
+        .await
+        .ok()
+        .flatten()
+}
+
 #[async_trait]
 impl Interactor for Console {
     async fn approve(&self, action: &str) -> Approval {
-        let question = format!(
-            "\n{}\nAllow? [y]es / [a]lways this session / [N]o: ",
-            printable(action)
-        );
-        let answer = tokio::task::spawn_blocking(move || read_line(question))
-            .await
-            .ok()
-            .flatten();
-        match answer.as_deref() {
+        let choices = "[y]es / [a]lways this session / [N]o";
+        match answer_to(action, choices).await.as_deref() {
             Some("y" | "yes") => Approval::Once,
             Some("a" | "always") => Approval::Session,
+            _ => Approval::Deny,
+        }
+    }
+
+    async fn approve_this_time(&self, action: &str) -> Approval {
+        match answer_to(action, "[y]es / [N]o").await.as_deref() {
+            Some("y" | "yes") => Approval::Once,
             _ => Approval::Deny,
         }
     }

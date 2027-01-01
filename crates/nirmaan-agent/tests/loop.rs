@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use common::*;
@@ -575,4 +576,68 @@ async fn a_new_task_knows_what_is_still_running() {
         "{system}"
     );
     setup.processes.kill_all();
+}
+
+#[tokio::test]
+async fn the_agent_is_told_what_was_already_changed() {
+    let setup = Setup::new();
+    let root = setup.root();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(root)
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+    };
+    git(&["init", "--initial-branch=main"]);
+    std::fs::write(root.join(".gitignore"), "state/\n").unwrap();
+    std::fs::write(root.join("done.txt"), "one\n").unwrap();
+    git(&["add", ".gitignore", "done.txt"]);
+    git(&["commit", "-m", "first"]);
+    std::fs::write(root.join("done.txt"), "edited by the user\n").unwrap();
+    std::fs::write(root.join("draft.txt"), "new\n").unwrap();
+
+    let run = setup.run("Look around.", Script::default()).await;
+    let system = run.script.seen.lock().unwrap()[0].0.clone();
+    assert!(
+        system.contains("when this task began: done.txt, draft.txt."),
+        "{system}"
+    );
+    assert!(system.contains("only when the user asks"));
+}
+
+#[tokio::test]
+async fn the_report_says_what_was_committed() {
+    let setup = Setup::new();
+    let root = setup.root();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+    };
+    git(&["init", "--initial-branch=main"]);
+    for (key, value) in [
+        ("user.name", "T"),
+        ("user.email", "t@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(&["config", key, value]);
+    }
+    std::fs::write(root.join("a.txt"), "one\n").unwrap();
+
+    let commit = json!({"action": "commit", "paths": ["a.txt"], "message": "Add a"});
+    let script = Script {
+        steps: Mutex::new([Ok(call("1", "git_write", commit))].into()),
+        ..Default::default()
+    };
+    let run = setup.run("Commit a.txt.", script).await;
+    assert_eq!(run.summary(), "Committed \"Add a\".");
+    // Asked first: a commit is made in the user's name.
+    assert_eq!(*setup.user.0.lock().unwrap(), ["Commit a.txt\nAdd a"]);
 }

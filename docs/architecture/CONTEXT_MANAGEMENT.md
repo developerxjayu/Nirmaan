@@ -30,8 +30,9 @@ gets smaller.
    - a structured summary (objective, constraints, decisions, progress, next
      steps, relevant files, critical details) which the next compaction
      *updates* instead of summarising a summary;
-   - the files read and changed, and the current plan, taken from tool records
-     rather than from the model's memory of them.
+   - the files read and changed, the current plan, and the commits, pushes and
+     GitHub posts already made, taken from tool records rather than from the
+     model's memory of them.
 4. **Emergency.** If the provider still says the request is too long, compaction
    repeats with smaller targets. If summarising itself fails, a digest is built
    from the records alone.

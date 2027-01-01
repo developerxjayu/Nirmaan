@@ -5,10 +5,9 @@ commands, checks the result and reports only what actually happened.
 
 **Early development (0.2).** The agent loop, context management, permissions,
 file and shell tools, subagents, background processes, web search and page
-reading, sessions and a terminal interface work. GitHub tools and several other
-planned features are not built yet. **No real model or search API has been
-called**: providers and search services are tested against local stand-in
-servers only. See [implementation status](docs/development/IMPLEMENTATION_STATUS.md).
+reading, undo, git and GitHub tools, sessions and a terminal interface work.
+Several planned features are not built yet. **No real model, search or GitHub
+API has been called**: they are tested against local stand-ins only. See [implementation status](docs/development/IMPLEMENTATION_STATUS.md).
 
 ## Quick start
 
@@ -45,6 +44,8 @@ nirmaan run "explain what this project does" --mode chat
 - Agent loop with tool use, retries, interruption, stall detection and layered context compaction
 - Modes `chat`, `plan`, `build`, `goal`; permission profiles `ask`, `balanced`, `unrestricted`
 - Tools: read, list, search, write, edit and delete files; run commands, also in the background; ask you; plan; remember
+- Undo, redo and diff of what each task changed, without touching your git history
+- Git: status, diff, history, commit, branch and push; GitHub pull requests, issues and Actions through `gh`, asking before anything is pushed or posted
 - Subagents that explore, review or carry out a piece of work in their own context
 - Web search (Tavily, Brave, Firecrawl) and page reading, with page text treated as untrusted
 - Providers: Anthropic, OpenAI, OpenRouter, Gemini, Ollama and other OpenAI-compatible APIs

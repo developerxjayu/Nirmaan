@@ -27,6 +27,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/undo", "Take back what the last task changed"),
     ("/redo", "Put undone changes back"),
     ("/diff", "Show what the last task changed"),
+    (
+        "/git",
+        "Branch, commits and GitHub; /git diff for uncommitted",
+    ),
     ("/memory", "Inspect and delete project notes"),
     ("/context", "Show where the context window goes"),
     ("/compact", "Summarise older turns now; add what to keep"),
@@ -217,11 +221,15 @@ pub const APPROVALS: [(&str, Approval); 3] = [
     ("Allow for this session", Approval::Session),
     ("Deny", Approval::Deny),
 ];
+/// For what is asked about every time.
+pub const ONCE_APPROVALS: [(&str, Approval); 2] =
+    [("Allow", Approval::Once), ("Deny", Approval::Deny)];
+pub type Choices = &'static [(&'static str, Approval)];
 
 pub enum Overlay {
     Menu(Menu),
     Prompt(Prompt),
-    Approval(String, Option<oneshot::Sender<Approval>>, usize),
+    Approval(String, Option<oneshot::Sender<Approval>>, usize, Choices),
     Question(Ask),
 }
 
@@ -509,6 +517,7 @@ pub fn run(app: &mut App, line: &str) {
         "/undo" => return app.preview_undo(Direction::Undo),
         "/redo" => return app.preview_undo(Direction::Redo),
         "/diff" => return app.show_diff(line[name.len()..].trim()),
+        "/git" => return app.show_git(line[name.len()..].trim()),
         "/queue" => {
             let queued: Vec<String> = app
                 .follow_ups
@@ -604,6 +613,11 @@ fn doctor(app: &mut App) {
     text.push_str(&format!(
         "Undo: {}\n",
         nirmaan_agent::undo_status(&app.config)
+    ));
+    text.push_str(&format!(
+        "Git: {}\nGitHub: {}\n",
+        nirmaan_tools::git::version().unwrap_or_else(|| "not installed".into()),
+        nirmaan_tools::github::status(app.workspace.as_ref().map(|w| w.root()))
     ));
     app.notice(text);
 }
@@ -1171,20 +1185,25 @@ pub fn overlay_key(app: &mut App, key: KeyEvent) {
             KeyCode::Char(c) => p.value.push(c),
             _ => {}
         },
-        Overlay::Approval(_, reply, selected) => {
+        Overlay::Approval(_, reply, selected, choices) => {
+            let offered = |wanted| choices.iter().any(|(_, answer)| *answer == wanted);
             let decided = match key.code {
                 KeyCode::Up => {
                     *selected = selected.saturating_sub(1);
                     None
                 }
                 KeyCode::Down => {
-                    *selected = (*selected + 1).min(2);
+                    *selected = (*selected + 1).min(choices.len() - 1);
                     None
                 }
-                KeyCode::Enter => Some(APPROVALS[*selected].1),
-                KeyCode::Char('1' | 'y') => Some(Approval::Once),
-                KeyCode::Char('2' | 'a') => Some(Approval::Session),
-                KeyCode::Char('3' | 'n') | KeyCode::Esc => Some(Approval::Deny),
+                KeyCode::Enter => Some(choices[*selected].1),
+                KeyCode::Char('y') => Some(Approval::Once),
+                KeyCode::Char('a') if offered(Approval::Session) => Some(Approval::Session),
+                KeyCode::Char('n') | KeyCode::Esc => Some(Approval::Deny),
+                // A number picks the choice shown beside it.
+                KeyCode::Char(c @ '1'..='9') if (c as usize - '1' as usize) < choices.len() => {
+                    Some(choices[c as usize - '1' as usize].1)
+                }
                 // Any other key means someone is typing, not answering, so
                 // the letters that follow must not count as a choice.
                 _ => {

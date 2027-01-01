@@ -2,6 +2,7 @@
 
 mod app;
 mod commands;
+mod repo;
 mod text;
 mod undo;
 mod view;

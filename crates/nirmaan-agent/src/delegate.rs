@@ -24,7 +24,15 @@ use crate::{Engine, Evidence, Finished, FollowUps, Progress, Run, Stop};
 pub(crate) const NAME: &str = "delegate";
 
 /// Tools that belong to the agent the user is talking to.
-pub(crate) const MAIN_ONLY: &[&str] = &[NAME, "ask_user", "update_plan", "remember"];
+pub(crate) const MAIN_ONLY: &[&str] = &[
+    NAME,
+    "ask_user",
+    "update_plan",
+    "remember",
+    // History and anything others can see are for the user to ask for.
+    "git_write",
+    "github_write",
+];
 
 /// The roles a subagent can have. Config and settings use these names.
 pub const ROLES: &[&str] = &["explore", "review", "worker"];
@@ -113,8 +121,9 @@ impl Kind {
                  fails and how sure you are. If you find none, say what you checked.\n"
             }
             Kind::Worker => {
-                "Your role: worker. Make the change described, and no other, then verify it. Report \
-                 the files you changed, the checks you ran and their results, and what is left.\n"
+                "Your role: worker. Make the change described, and no other, then verify it. Do not \
+                 commit or push. Report the files you changed, the checks you ran and their \
+                 results, and what is left.\n"
             }
         }
     }
@@ -236,6 +245,12 @@ impl Interactor for Labeled {
             .await
     }
 
+    async fn approve_this_time(&self, action: &str) -> Approval {
+        self.inner
+            .approve_this_time(&format!("[{} subagent] {action}", self.who))
+            .await
+    }
+
     async fn ask(&self, _: Question) -> Option<Vec<String>> {
         None
     }
@@ -303,6 +318,7 @@ impl Engine {
                     id: id.into(),
                     kind,
                 }),
+                changed_before: Vec::new(),
                 ctx: ToolContext {
                     mode: if kind.read_only() {
                         Mode::Plan

@@ -102,6 +102,69 @@ impl Drop for ProcessTree {
     }
 }
 
+/// What a program printed and how it ended.
+pub(crate) struct Ran {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Run a program to completion, feeding it `input`, and end it and its children
+/// if the task is cancelled or it takes longer than `limit`.
+pub(crate) async fn capture(
+    command: std::process::Command,
+    input: Option<&str>,
+    limit: Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Ran, ToolError> {
+    let name = command.get_program().to_string_lossy().into_owned();
+    let mut command = Command::from(command);
+    command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn().map_err(|e| {
+        ToolError::Failed(match e.kind() {
+            std::io::ErrorKind::NotFound => format!("{name} is not installed"),
+            _ => format!("could not start {name}: {e}"),
+        })
+    })?;
+    let tree = ProcessTree(child.id());
+    let stdout = Arc::new(Mutex::new(Capture::default()));
+    let stderr = Arc::new(Mutex::new(Capture::default()));
+    let mut readers = [
+        drain(child.stdout.take(), stdout.clone()),
+        drain(child.stderr.take(), stderr.clone()),
+    ];
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        // A program that exits without reading is reported by its status.
+        let _ = tokio::io::AsyncWriteExt::write_all(&mut stdin, input.as_bytes()).await;
+    }
+    let status = tokio::select! {
+        status = tokio::time::timeout(limit, child.wait()) => status,
+        _ = cancel.cancelled() => return Err(ToolError::Cancelled),
+    };
+    drop(tree);
+    for reader in &mut readers {
+        let _ = tokio::time::timeout(Duration::from_secs(2), reader).await;
+    }
+    let status = status
+        .map_err(|_| ToolError::Failed(format!("{name} took more than {}s", limit.as_secs())))?
+        .map_err(|e| ToolError::Failed(e.to_string()))?;
+    let stdout = stdout.lock().expect("capture").render();
+    let stderr = stderr.lock().expect("capture").render();
+    Ok(Ran {
+        success: status.success(),
+        stdout,
+        stderr,
+    })
+}
+
 /// The platform shell running `command`, in its own process group and without
 /// anything that looks like a secret in its environment.
 pub(crate) fn command_for(command: &str, secrets: &[String]) -> Command {

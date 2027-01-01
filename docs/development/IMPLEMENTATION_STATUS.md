@@ -32,8 +32,9 @@ target platforms), Blocked. **Nothing is Completed yet.**
 | `/agent-config` | Tested | |
 | Install scripts, release builds | Tested | Installed on Linux, macOS, Windows in CI. **No release published** |
 | `nirmaan update`, `/update` | Tested | Reports only; does not replace itself |
-| Git and GitHub tools | Not Started | Possible by hand through commands |
-| `/plan`, `/review`, `/debug`, `/git`, `/theme`, `/attach-media` | Not Started | Plan exists as a mode |
+| Git tools and `/git` | Tested | Real git against temporary repositories |
+| GitHub tools | Tested | Stand-in `gh` only. **Never run against GitHub** |
+| `/plan`, `/review`, `/debug`, `/theme`, `/attach-media` | Not Started | Plan exists as a mode |
 | Media attachment | Not Started | |
 | `nirmaan init` | Not Started | |
 | MCP, skills, plugins | Not Started | |

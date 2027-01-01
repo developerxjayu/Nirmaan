@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 
 use crate::app::{App, Card, Entry, State, Target};
-use crate::commands::{Overlay, APPROVALS, COMMANDS};
+use crate::commands::{Overlay, COMMANDS};
 use crate::text::{clean, fit, shimmer, width, wrap};
 
 const PANEL: Color = Color::Indexed(236);
@@ -365,9 +365,9 @@ fn overlay_lines(app: &App, overlay: &Overlay, total: usize) -> (Vec<Line<'stati
                 .collect();
             (heading(&p.title), body, 0, "enter confirm · esc cancel")
         }
-        Overlay::Approval(action, _, selected) => {
+        Overlay::Approval(action, _, selected, choices) => {
             // The whole command must be readable before it is approved.
-            let rows: Vec<(String, String)> = APPROVALS
+            let rows: Vec<(String, String)> = choices
                 .iter()
                 .map(|(l, _)| (l.to_string(), String::new()))
                 .collect();
@@ -375,7 +375,11 @@ fn overlay_lines(app: &App, overlay: &Overlay, total: usize) -> (Vec<Line<'stati
             let mut head = heading("Permission needed");
             head.extend(wrap(action, total).into_iter().map(Line::raw));
             head.push(Line::default());
-            (head, body, start, "y once · a session · n or esc deny")
+            let hint = match choices.len() {
+                2 => "y allow · n or esc deny · asked every time",
+                _ => "y once · a session · n or esc deny",
+            };
+            (head, body, start, hint)
         }
         Overlay::Question(ask) => {
             let rows: Vec<(String, String)> = ask

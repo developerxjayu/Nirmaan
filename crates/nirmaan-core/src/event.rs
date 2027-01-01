@@ -163,6 +163,11 @@ pub struct Question {
 #[async_trait]
 pub trait Interactor: Send + Sync {
     async fn approve(&self, action: &str) -> Approval;
+    /// Ask about something whose answer is never remembered, such as a push.
+    /// An interface should not offer "for this session" here.
+    async fn approve_this_time(&self, action: &str) -> Approval {
+        self.approve(action).await
+    }
     /// `None` means no answer is available.
     async fn ask(&self, question: Question) -> Option<Vec<String>>;
 }

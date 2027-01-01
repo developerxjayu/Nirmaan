@@ -50,6 +50,8 @@ pub(crate) struct Digest {
     summary: String,
     /// Taken from tool records, not from anyone's memory of them.
     changed: Vec<String>,
+    /// Commits, pushes and posts, which must not be done twice.
+    published: Vec<String>,
     read: Vec<String>,
     plan: Vec<PlanStep>,
 }
@@ -281,6 +283,8 @@ fn stub(call: Option<&(String, Value)>, content: &str, failed: bool) -> String {
     let what = match name {
         "read_file" | "write_file" | "edit_file" | "list_dir" => format!("{name} {}", arg("path")),
         "run_command" => format!("run_command `{}`", arg("command")),
+        "git" => format!("git {} {} {}", arg("action"), arg("rev"), arg("path")),
+        "github" => format!("github {} {}", arg("action"), input["number"]),
         "search_files" => format!("search_files /{}/ {}", arg("pattern"), arg("name")),
         "apply_patch" => {
             let files = patched_files(input["patch"].as_str().unwrap_or(""));
@@ -307,6 +311,38 @@ fn stub(call: Option<&(String, Value)>, content: &str, failed: bool) -> String {
         out.push_str(&format!("\nBegan: {first}\nEnded: {last}"));
     }
     out
+}
+
+/// What a call added to the project's history or showed to others.
+pub(crate) fn published(name: &str, input: &Value) -> Option<String> {
+    let line = |key: &str| {
+        let text = input[key].as_str().unwrap_or("").trim();
+        first_chars(text.lines().next().unwrap_or(""), 100)
+    };
+    let number = || input["number"].as_u64().unwrap_or_default();
+    let done = match (name, input["action"].as_str()?) {
+        ("git_write", "commit") => format!("committed \"{}\"", line("message")),
+        ("git_write", "push") => "pushed the current branch".into(),
+        ("git_write", "branch") => format!("created the branch {}", line("branch")),
+        ("git_write", "switch") => format!("switched to the branch {}", line("branch")),
+        ("git_write", "restore") => {
+            let paths: Vec<&str> = input["paths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let paths = first_chars(&paths.join(", "), 100);
+            format!("discarded uncommitted changes in {paths}")
+        }
+        ("github_write", "pr_create") => format!("opened a pull request \"{}\"", line("title")),
+        ("github_write", "issue_create") => format!("opened an issue \"{}\"", line("title")),
+        ("github_write", "pr_comment") => format!("commented on pull request #{}", number()),
+        ("github_write", "issue_comment") => format!("commented on issue #{}", number()),
+        ("github_write", "pr_review") => format!("reviewed pull request #{}", number()),
+        _ => return None,
+    };
+    Some(done)
 }
 
 /// Replace old output, and old file contents the agent sent, with stubs.
@@ -430,6 +466,13 @@ impl Digest {
                     }
                     Block::ToolUse { id, name, input } if !failed.contains(id.as_str()) => {
                         let path = input["path"].as_str().unwrap_or("");
+                        if let Some(done) = published(name, input) {
+                            // Kept in order and never merged: two alike are two.
+                            self.published.push(done);
+                            if self.published.len() > 40 {
+                                self.published.remove(0);
+                            }
+                        }
                         match name.as_str() {
                             "write_file" | "edit_file" | "delete_file" => {
                                 latest(&mut self.changed, path)
@@ -475,6 +518,12 @@ impl Digest {
         out.push_str(&format!("\nWork so far:\n{}\n", self.summary));
         if !self.changed.is_empty() {
             out.push_str(&format!("\nFiles changed: {}\n", self.changed.join(", ")));
+        }
+        if !self.published.is_empty() {
+            out.push_str("\nAlready done to the repository or GitHub (do not repeat):\n");
+            for done in &self.published {
+                out.push_str(&format!("- {done}\n"));
+            }
         }
         if !self.read.is_empty() {
             out.push_str(&format!(
@@ -722,7 +771,7 @@ pub fn report(
     session: Option<&str>,
 ) -> Result<String> {
     let delegates = limits.delegation && ctx.workspace.is_some();
-    let system = prompt::system(ctx, store, None, delegates);
+    let system = prompt::system(ctx, store, None, delegates, &[]);
     let mut specs = tools.specs(ctx);
     if delegates {
         specs.push(delegate::spec(ctx.mode));
@@ -905,6 +954,38 @@ mod tests {
         let text = digest.render().text();
         assert!(text.contains("Build a blog") && text.contains("request 19"));
         assert!(!text.contains("request 3 "));
+    }
+
+    #[test]
+    fn the_digest_remembers_what_was_published() {
+        let mut digest = Digest::default();
+        let commit = json!({"action": "commit", "message": "Fix the parser\n\nDetails."});
+        digest.absorb(
+            &[
+                call("1", "git_write", commit.clone()),
+                result("1", "Committed abc: Fix the parser", false),
+                call("2", "git_write", json!({"action": "push"})),
+                result("2", "declined", true),
+                call(
+                    "3",
+                    "github_write",
+                    json!({"action": "pr_comment", "number": 4}),
+                ),
+                result("3", "Posted.", false),
+                call("4", "git_write", commit),
+                result("4", "Committed def: Fix the parser", false),
+            ],
+            10_000,
+            |_| None,
+        );
+        let text = digest.render().text();
+        assert_eq!(
+            text.matches("- committed \"Fix the parser\"\n").count(),
+            2,
+            "{text}"
+        );
+        assert!(text.contains("commented on pull request #4"));
+        assert!(!text.contains("pushed"));
     }
 
     #[test]

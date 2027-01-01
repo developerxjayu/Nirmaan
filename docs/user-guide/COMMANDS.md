@@ -28,6 +28,7 @@ anything needing approval is refused.
 | `/workspace` | Select the project directory |
 | `/memory` | View and delete project notes |
 | `/diff` | What the latest task changed |
+| `/git`, `/git diff` | Branch, commits and GitHub access; everything not committed |
 | `/undo`, `/redo` | Take a task's changes back, or put them back |
 | `/context`, `/compact` | Show what fills the context window; summarise older turns |
 | `/subagents` | What subagents did, and their limits |
@@ -51,6 +52,25 @@ anything needing approval is refused.
 | PgUp, PgDn, wheel | Scroll |
 
 In an approval dialog: `y` once, `a` for this session, `n` or Esc to deny.
+Pushing, posting to GitHub and discarding changes offer only `y` or `n`: they
+are asked about every time.
+
+## Git and GitHub
+
+In a git repository the agent can look at status, differences and history on its
+own. It commits, branches or pushes when you ask, and each of those is approved
+first.
+
+For pull requests, issues and Actions runs, install the
+[GitHub CLI](https://cli.github.com) and sign in once:
+
+```sh
+pkg install gh        # Termux; elsewhere see cli.github.com
+gh auth login
+```
+
+`/git` or `/doctor` says whether it is ready. Nirmaan uses that sign-in and never
+sees the token.
 
 ## Undo
 

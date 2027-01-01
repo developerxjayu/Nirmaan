@@ -166,6 +166,24 @@ async fn approval_dialog_shows_the_command_and_answers() {
 }
 
 #[tokio::test]
+async fn a_push_cannot_be_allowed_for_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    let (reply, mut answer) = oneshot::channel();
+    app.on_request(Request::ApproveOnce("Push 1 commit".into(), reply));
+    let shown = screen(&mut app, 70, 20);
+    find(&shown, "2. Deny");
+    assert!(!shown.concat().contains("for this session"));
+    app.guard = None;
+    // The key that grants the session elsewhere does nothing here.
+    press(&mut app, KeyCode::Char('a'));
+    assert!(answer.try_recv().is_err());
+    app.guard = None;
+    press(&mut app, KeyCode::Char('2'));
+    assert_eq!(answer.try_recv().unwrap(), nirmaan_core::Approval::Deny);
+}
+
+#[tokio::test]
 async fn typing_in_progress_cannot_approve_a_dialog() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = app(dir.path());

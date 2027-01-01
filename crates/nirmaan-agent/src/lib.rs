@@ -77,6 +77,8 @@ pub(crate) struct Run {
     log: Option<String>,
     /// Set when this run is a subagent's.
     agent: Option<Agent>,
+    /// Files with uncommitted changes when the task began.
+    changed_before: Vec<String>,
     ctx: ToolContext,
     follow_ups: FollowUps,
     events: UnboundedSender<Event>,
@@ -97,6 +99,8 @@ struct Evidence {
     by_commands: BTreeSet<String>,
     /// Commands run since the last file change, and whether each exited 0.
     checks: Vec<(String, bool)>,
+    /// Commits, pushes and posts that succeeded.
+    published: Vec<String>,
 }
 
 impl Evidence {
@@ -113,7 +117,22 @@ impl Evidence {
         })
     }
 
+    /// What happened, for the end of the run.
     fn summary(&self) -> String {
+        let mut done = self.published.join(", ");
+        let Some(first) = done.chars().next() else {
+            return self.files();
+        };
+        done.replace_range(..first.len_utf8(), &first.to_uppercase().to_string());
+        done.push('.');
+        // A commit or a push is the news, even with no file to report.
+        if self.changed.is_empty() && self.by_commands.is_empty() {
+            return done;
+        }
+        format!("{} {done}", self.files())
+    }
+
+    fn files(&self) -> String {
         if self.changed.is_empty() {
             return match self.by_commands.is_empty() {
                 true => "No files were changed.".into(),
@@ -187,6 +206,23 @@ fn only_looks(command: &str) -> bool {
         })
 }
 
+/// The files with uncommitted changes, so the agent knows what was there before
+/// it. A repository too slow to answer is left unsaid rather than waited for.
+async fn uncommitted(ctx: &ToolContext) -> Vec<String> {
+    let Some(root) = ctx.workspace.as_ref().map(|w| w.root().to_path_buf()) else {
+        return Vec::new();
+    };
+    if !nirmaan_tools::git::repository(&root) {
+        return Vec::new();
+    }
+    let asked = tokio::task::spawn_blocking(move || nirmaan_tools::git::uncommitted(&root));
+    tokio::time::timeout(Duration::from_secs(5), asked)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
+}
+
 /// Whether the project has something that could check a change.
 fn has_build(ctx: &ToolContext) -> bool {
     const MARKERS: &[&str] = &[
@@ -242,6 +278,7 @@ impl Engine {
             session: Some(task.session.clone()),
             log: Some(task.session),
             agent: None,
+            changed_before: Vec::new(),
             ctx,
             follow_ups: task.follow_ups,
             events: task.events,
@@ -257,6 +294,7 @@ impl Engine {
             let recorder = checkpoints.recorder(workspace.root(), session, &prompt);
             run.ctx.checkpoint = Some(Arc::new(recorder));
         }
+        run.changed_before = uncommitted(&run.ctx).await;
         let mut progress = Progress::default();
         let (outcome, reason) = match self.drive(&run, &prompt, &mut progress).await {
             Ok((outcome, reason)) => (outcome, reason),
@@ -367,7 +405,8 @@ impl Engine {
 
     fn system(&self, run: &Run) -> String {
         let kind = run.agent.as_ref().map(|a| a.kind);
-        prompt::system(&run.ctx, &self.store, kind, self.delegates(&run.ctx))
+        let delegates = self.delegates(&run.ctx);
+        prompt::system(&run.ctx, &self.store, kind, delegates, &run.changed_before)
     }
 
     fn emit(&self, run: &Run, event: Event) {
@@ -821,6 +860,10 @@ impl Engine {
                     diff: change.diff,
                 },
             );
+        }
+        if !failed {
+            let done = context::published(name, input);
+            progress.evidence.published.extend(done);
         }
         progress.error_streak = if failed { progress.error_streak + 1 } else { 0 };
         let seen = progress.repeats.entry(signature).or_insert(0);

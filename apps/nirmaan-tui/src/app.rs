@@ -23,7 +23,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use crate::commands::{self, Act, Menu, Overlay, COMMANDS};
+use crate::commands::{self, Act, Choices, Menu, Overlay, APPROVALS, COMMANDS, ONCE_APPROVALS};
 
 pub struct Options {
     pub config: Config,
@@ -42,6 +42,8 @@ const DIALOG_QUIET: Duration = Duration::from_millis(600);
 /// Things that arrive from outside the keyboard.
 pub enum Request {
     Approve(String, oneshot::Sender<Approval>),
+    /// An approval that is never remembered.
+    ApproveOnce(String, oneshot::Sender<Approval>),
     Ask(Question, oneshot::Sender<Option<Vec<String>>>),
     Models(String, Result<Vec<ModelInfo>, String>),
     /// Something that finished in the background to tell the user.
@@ -61,6 +63,11 @@ impl Interactor for Bridge {
     async fn approve(&self, action: &str) -> Approval {
         let (tx, rx) = oneshot::channel();
         let _ = self.0.send(Request::Approve(action.into(), tx));
+        rx.await.unwrap_or(Approval::Deny)
+    }
+    async fn approve_this_time(&self, action: &str) -> Approval {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.0.send(Request::ApproveOnce(action.into(), tx));
         rx.await.unwrap_or(Approval::Deny)
     }
     async fn ask(&self, question: Question) -> Option<Vec<String>> {
@@ -780,12 +787,17 @@ impl App {
         }
     }
 
+    fn ask_approval(&mut self, action: String, reply: oneshot::Sender<Approval>, choices: Choices) {
+        self.guard = Some(Instant::now());
+        self.overlays
+            .push(Overlay::Approval(action, Some(reply), 0, choices));
+    }
+
     pub fn on_request(&mut self, request: Request) {
         match request {
-            Request::Approve(action, reply) => {
-                self.guard = Some(Instant::now());
-                self.overlays
-                    .push(Overlay::Approval(action, Some(reply), 0));
+            Request::Approve(action, reply) => self.ask_approval(action, reply, &APPROVALS),
+            Request::ApproveOnce(action, reply) => {
+                self.ask_approval(action, reply, &ONCE_APPROVALS)
             }
             Request::Notice(text) => self.notice(text),
             Request::Menu(menu) => {

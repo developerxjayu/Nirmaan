@@ -24,7 +24,7 @@ must be a complete brief; the tool description says so.
   workspace, the interrupt.
 - Its approval requests are labelled, for example `[worker subagent] Run …`.
 - Never available: `delegate` (no nesting), `ask_user`, `update_plan`,
-  `remember`, and the conversation.
+  `remember`, `git_write`, `github_write`, and the conversation.
 - Its own: context window and compaction, file-freshness records, step limit
   (`subagent_max_steps`, 30).
 
