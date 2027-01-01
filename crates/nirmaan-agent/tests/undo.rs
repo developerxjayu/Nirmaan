@@ -176,3 +176,42 @@ async fn the_model_is_told_about_an_undo() {
     assert!(sent.contains("new.md"), "{sent}");
     assert_paired(&next.script);
 }
+
+#[tokio::test]
+async fn a_patch_that_renames_and_adds_files_is_undone_whole() {
+    let (setup, _base) = setup();
+    let patch = "*** Begin Patch\n*** Update File: notes.txt\n*** Move to: docs/notes.md\n\
+                 -old\n+new\n*** Add File: extra.txt\n+more\n*** End Patch";
+    let run = setup
+        .run(
+            "move the notes",
+            script(vec![
+                Ok(call("p", "apply_patch", json!({"patch": patch}))),
+                Ok(say("Moved.")),
+            ]),
+        )
+        .await;
+    assert_eq!(read(&setup, "docs/notes.md").as_deref(), Some("new\n"));
+    assert_eq!(read(&setup, "notes.txt"), None);
+    let shown: Vec<_> = run
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::FileChanged { path, kind, .. } => Some(format!("{kind} {path}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        ["renamed notes.txt → docs/notes.md", "created extra.txt"]
+    );
+    // The old name is the tool's doing, not a command's.
+    assert!(!run.summary().contains("Commands"), "{}", run.summary());
+
+    let mut done = undo(&setup).await;
+    done.sort();
+    assert_eq!(done, ["docs/notes.md", "extra.txt", "notes.txt"]);
+    assert_eq!(read(&setup, "notes.txt").as_deref(), Some("old\n"));
+    assert_eq!(read(&setup, "docs/notes.md"), None);
+    assert_eq!(read(&setup, "extra.txt"), None);
+}

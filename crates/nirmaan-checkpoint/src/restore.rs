@@ -265,7 +265,7 @@ impl Shadow {
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
-            "--no-renames",
+            "--find-renames",
             from,
             to,
             "--",
