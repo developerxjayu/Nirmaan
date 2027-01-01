@@ -45,6 +45,11 @@ command_timeout_secs = 120
 context_tokens = 120000
 max_output_tokens = 16000
 
+[checkpoints]                           # what /undo keeps
+enabled = true
+max_file_mb = 10                        # larger files are not copied
+keep = 100                              # tasks remembered per project
+
 [[providers]]
 name = "anthropic"
 kind = "anthropic"

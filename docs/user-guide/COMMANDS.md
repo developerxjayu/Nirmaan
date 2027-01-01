@@ -6,6 +6,9 @@
 nirmaan [--workspace DIR] [--model provider/id] [--continue | --resume ID]
 nirmaan run "task" [--mode M] [--permissions P] [--json]
 nirmaan sessions
+nirmaan diff                 # what the latest task changed
+nirmaan undo [--yes]         # take the latest task's changes back
+nirmaan redo [--yes]         # put them back again
 nirmaan keys set NAME | list | remove NAME
 nirmaan update
 ```
@@ -24,6 +27,8 @@ anything needing approval is refused.
 | `/sessions`, `/session`, `/new` | Browse, rename, delete, clear, export, start |
 | `/workspace` | Select the project directory |
 | `/memory` | View and delete project notes |
+| `/diff` | What the latest task changed |
+| `/undo`, `/redo` | Take a task's changes back, or put them back |
 | `/context`, `/compact` | Show what fills the context window; summarise older turns |
 | `/subagents` | What subagents did, and their limits |
 | `/processes` | Background processes: output, stop, restart |
@@ -46,3 +51,18 @@ anything needing approval is refused.
 | PgUp, PgDn, wheel | Scroll |
 
 In an approval dialog: `y` once, `a` for this session, `n` or Esc to deny.
+
+## Undo
+
+Each task that changes files can be undone, one at a time, newest first. Before
+anything happens you see which files would be removed, restored or recreated.
+
+- A file you edited after the task is left as it is, and listed with the reason.
+- Your own git history, staging area and stashes are not touched.
+- The agent is told what was undone, so it does not assume its changes are
+  still there.
+
+What undo cannot bring back: files that look like credentials, files over the
+size limit, writes made by a background process after the task, changes made by
+commands to files your `.gitignore` excludes, and anything outside the project.
+Undo needs `git` to be installed.

@@ -17,6 +17,7 @@ file it reads. So limits are enforced in code, not only in the prompt.
 | Write inside workspace | prompt | yes (`.git`, `.nirmaan`, credential files: prompt) | yes |
 | Write outside workspace | prompt | prompt | yes (credential files: prompt) |
 | Delete | prompt | prompt | yes (credential files outside: prompt) |
+| Rename | prompt | yes (prompt if either name is `.git`, `.nirmaan`, a credential file or outside) | yes (credential files outside: prompt) |
 | Command | prompt | small read-only list, else prompt | yes |
 | Web search | prompt | yes | yes |
 | Fetch a page | prompt | prompt (per site) | yes |
@@ -39,6 +40,16 @@ reading pages change nothing, so they work in every mode.
   → off for sensitive projects.
 - What a page says is untrusted. The model is told so, but can still be misled;
   the permission prompts are the real limit.
+
+## Undo copies
+
+To undo a task, copies of the files it changed, and for tasks that run commands,
+snapshots of the project, are kept in a separate git store under the data
+directory (`checkpoints/`, mode 0700 on Unix). The project's own repository is
+not touched. Files that look like credentials by name (`.env`, private keys,
+`.npmrc`, …) are never copied, so they also cannot be restored. A secret inside
+an ordinary file is copied with it. `[checkpoints] enabled = false` turns this
+off; deleting the folder removes all copies.
 
 ## Limits of these protections
 

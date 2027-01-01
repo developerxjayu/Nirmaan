@@ -6,10 +6,12 @@ and how to run it. `Registry::execute` checks every action before running.
 | Tool | Notes |
 |---|---|
 | `read_file` | UTF-8, up to 4 MB, optional line range |
-| `list_dir` | |
-| `search_files` | Regex; respects `.gitignore`; skips credential files |
-| `write_file`, `edit_file` | `edit_file` needs a unique match unless `replace_all` |
-| `delete_file` | Asks first except in `unrestricted` |
+| `list_dir` | Given a file: size, line count, line endings, age, executable |
+| `search_files` | By contents (regex), by name (glob), or both; respects `.gitignore`; contents of credential files are not searched |
+| `write_file` | Creates or replaces a whole file |
+| `edit_file` | One replacement, or a list that applies together or not at all; see [Editing](#editing) |
+| `apply_patch` | Creates, changes, renames and deletes several files; all or nothing |
+| `delete_file` | Asks first except in `unrestricted`; refuses symbolic links |
 | `run_command` | `sh` (PowerShell on Windows), no stdin, timeout, process tree killed on exit; `background: true` for servers and watchers |
 | `process` | List background processes, read or wait for their output, stop or restart them. All are killed when Nirmaan exits |
 | `web_search` | Offered only when a search service is set up. Returns titles, addresses and snippets |
@@ -25,6 +27,24 @@ command's environment.
 
 `chat` and `plan` modes do not offer changing tools, and the policy refuses them
 anyway if called.
+
+## Editing
+
+Text an edit names is looked for, in order: exactly; with typographic quotes,
+dashes, spaces and line endings treated as plain; ignoring trailing spaces;
+ignoring indentation. Every line must agree. There is no "similar enough" step.
+
+- A match that is not exact must be the only one, and the model is told what
+  differed and shown the resulting lines.
+- With indentation ignored, the new lines are moved to the file's indentation
+  (including spaces to tabs). If that cannot be worked out from the matched
+  lines, the edit is refused.
+- Lines an edit leaves alone keep their own bytes and line endings.
+- A file that changed on disk since it was read is not edited until it is read
+  again.
+- `apply_patch` uses the `*** Begin Patch` format. Every change is worked out in
+  memory first; if writing fails partway, what was written is put back. A patch
+  without its closing line is refused, so a cut-off reply changes nothing.
 
 ## Web tools
 
