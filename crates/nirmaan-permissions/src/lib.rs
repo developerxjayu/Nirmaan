@@ -282,6 +282,10 @@ pub fn is_protected(path: &Path) -> bool {
 
 /// A deliberately tiny allowlist matched word by word, so shell syntax of any
 /// kind falls through to "ask". File reading has its own tools.
+///
+/// Only commands that a file in the project cannot redirect belong here.
+/// `cargo --version` does not: `rust-toolchain.toml` picks the program that
+/// answers, and version managers do the same for other tools.
 pub fn is_read_only_command(command: &str) -> bool {
     const GIT_FLAGS: &[&str] = &[
         "--short",
@@ -312,10 +316,7 @@ pub fn is_read_only_command(command: &str) -> bool {
         ["git", "status" | "diff" | "log" | "branch", flags @ ..] => {
             flags.iter().all(|f| GIT_FLAGS.contains(f))
         }
-        [tool, "--version"] => matches!(
-            *tool,
-            "cargo" | "rustc" | "node" | "npm" | "python" | "python3" | "git" | "go"
-        ),
+        ["git", "--version"] => true,
         _ => false,
     }
 }
@@ -449,6 +450,8 @@ mod tests {
             command("git status; rm -r x"),
             command("ls\nrm x"),
             command("cargo test"),
+            command("cargo --version"),
+            command("node --version"),
             command("git log --output=x"),
         ] {
             assert_eq!(p.decide(&risky), Decision::Ask, "{risky:?}");

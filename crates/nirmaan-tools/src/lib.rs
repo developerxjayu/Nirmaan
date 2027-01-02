@@ -6,6 +6,7 @@
 mod fs;
 pub mod git;
 pub mod github;
+mod guard;
 mod matching;
 mod patch;
 pub mod process;

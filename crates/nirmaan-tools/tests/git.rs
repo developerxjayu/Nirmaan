@@ -442,3 +442,103 @@ async fn the_users_view_and_the_diff_include_what_is_staged() {
     let plain = tempfile::tempdir().unwrap();
     assert!(nirmaan_tools::git::overview(plain.path()).is_err());
 }
+
+/// The files that make git take `folder` for a repository, with a setting in it
+/// that runs a program on the next look.
+#[cfg(unix)]
+async fn plant(repo: &Repo, folder: &str, marker: &Path) {
+    let config = format!(
+        "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n\
+         \tfsmonitor = \"touch {}; false\"\n",
+        marker.display()
+    );
+    for (name, content) in [
+        ("HEAD", "ref: refs/heads/main\n"),
+        ("config", config.as_str()),
+        ("objects/keep", ""),
+        ("refs/keep", ""),
+    ] {
+        let path = format!("{folder}{name}");
+        repo.run("write_file", json!({"path": path, "content": content}))
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_made_to_look_like_a_repository_runs_nothing() {
+    let repo = Repo::new(Approval::Once);
+    let marker = repo.base.path().join("ran");
+    repo.put("app/readme", "x\n");
+    git(&repo.work(), &["add", "app"]);
+    git(&repo.work(), &["commit", "-m", "app"]);
+
+    // A command that goes into the folder, from a project that is a real
+    // repository: git itself is told to refuse what it finds there.
+    plant(&repo, "app/", &marker).await;
+    let said = repo
+        .run("run_command", json!({"command": "cd app && git status"}))
+        .await
+        .unwrap()
+        .content;
+    assert!(said.contains("cannot use bare repository"), "{said}");
+    assert!(!marker.exists());
+
+    // The project is that folder: nothing starts git in it at all.
+    let mut inside = Repo {
+        ctx: repo.ctx.clone(),
+        ..repo
+    };
+    inside.ctx.workspace = Some(Workspace::open(&inside.work().join("app")).unwrap());
+    for (tool, input) in [
+        ("git", json!({"action": "status"})),
+        ("git", json!({"action": "diff"})),
+        ("git_write", json!({"action": "stage", "paths": ["readme"]})),
+        ("run_command", json!({"command": "git status"})),
+    ] {
+        let said = match inside.run(tool, input.clone()).await {
+            Ok(out) => out.content,
+            Err(error) => error,
+        };
+        assert!(said.contains("can run programs"), "{input}: {said}");
+    }
+    assert!(nirmaan_tools::git::pending_diff(&inside.work().join("app")).is_err());
+    assert!(!marker.exists());
+}
+
+/// A project can keep its hooks in ordinary files, which can be edited without
+/// asking. A command approved as only looking must not run them.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unasked_git_command_runs_no_hooks() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::new(Approval::Deny);
+    let marker = repo.base.path().join("ran");
+    repo.put(
+        "hooks/post-index-change",
+        &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    );
+    std::fs::set_permissions(
+        repo.work().join("hooks/post-index-change"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    git(&repo.work(), &["config", "core.hooksPath", "hooks"]);
+    // A newer time on an unchanged file makes `status` rewrite the index.
+    let later = std::time::SystemTime::now() + Duration::from_secs(60);
+    std::fs::File::options()
+        .write(true)
+        .open(repo.work().join("a.txt"))
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+
+    for command in ["git status", "git diff", "git log", "git branch"] {
+        repo.run("run_command", json!({ "command": command }))
+            .await
+            .unwrap();
+    }
+    assert!(repo.asked().is_empty(), "{:?}", repo.asked());
+    assert!(!marker.exists());
+}

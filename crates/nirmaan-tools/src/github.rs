@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::shell::{capture, Ran};
-use crate::{git, parse, secrets, Tool, ToolContext, ToolError, ToolOutput};
+use crate::{git, guard, parse, secrets, Tool, ToolContext, ToolError, ToolOutput};
 
 const LIMIT: Duration = Duration::from_secs(90);
 
@@ -36,6 +36,8 @@ fn command(root: &Path, secrets: &[String]) -> Command {
     for name in secrets {
         command.env_remove(name);
     }
+    // For the git that `gh` runs.
+    command.envs(guard::config_env(&[guard::BARE]));
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -219,7 +221,9 @@ fn hide_tokens(ctx: &ToolContext, mut text: String) -> String {
 }
 
 async fn gh(ctx: &ToolContext, args: &[&str], input: Option<&str>) -> Result<Ran, ToolError> {
-    let mut command = command(ctx.workspace()?.root(), &ctx.secret_envs);
+    let root = ctx.workspace()?.root();
+    guard::check(root).map_err(ToolError::Failed)?;
+    let mut command = command(root, &ctx.secret_envs);
     command.args(args);
     capture(command, input, LIMIT, &ctx.cancel).await
 }

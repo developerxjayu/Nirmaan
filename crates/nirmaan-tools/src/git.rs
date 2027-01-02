@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use crate::fs::{change, read_text};
 use crate::shell::{capture, Ran};
-use crate::{parse, secrets, Tool, ToolContext, ToolError, ToolOutput};
+use crate::{guard, parse, secrets, Tool, ToolContext, ToolError, ToolOutput};
 
 const LIMIT: Duration = Duration::from_secs(120);
 
@@ -24,7 +24,10 @@ const LIMIT: Duration = Duration::from_secs(120);
 /// command that only looks runs none and writes nothing.
 fn command(root: &Path, secrets: &[String], hooks: bool) -> Command {
     let mut command = Command::new("git");
+    let (key, value) = guard::BARE;
     command.current_dir(root).args([
+        "-c",
+        &format!("{key}={value}"),
         "-c",
         "core.quotepath=false",
         "-c",
@@ -71,6 +74,7 @@ fn command(root: &Path, secrets: &[String], hooks: bool) -> Command {
 
 /// A quick question to git, answered now.
 fn query(root: &Path, args: &[&str]) -> Result<String, String> {
+    guard::check(root)?;
     let out = command(root, &[], false)
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -162,7 +166,9 @@ async fn run(
     input: Option<&str>,
     hooks: bool,
 ) -> Result<Ran, ToolError> {
-    let mut git = command(ctx.workspace()?.root(), &ctx.secret_envs, hooks);
+    let root = ctx.workspace()?.root();
+    guard::check(root).map_err(ToolError::Failed)?;
+    let mut git = command(root, &ctx.secret_envs, hooks);
     git.args(args);
     capture(git, input, LIMIT, &ctx.cancel).await
 }
@@ -234,9 +240,14 @@ fn new_files(listing: &str) -> String {
 
 /// The installed git, for the health check.
 pub fn version() -> Option<String> {
-    query(Path::new("."), &["--version"])
+    // Asking for the version reads no repository, wherever this is run from.
+    let out = command(Path::new("."), &[], false)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
         .ok()
-        .map(|v| v.trim().to_string())
+        .filter(|o| o.status.success())?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 /// What `/git` shows: the branch, what is not committed and the latest commits.

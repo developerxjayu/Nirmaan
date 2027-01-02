@@ -5,13 +5,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use nirmaan_core::ToolSpec;
-use nirmaan_permissions::Action;
+use nirmaan_permissions::{is_read_only_command, Action};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
-use crate::{parse, process, Tool, ToolContext, ToolError, ToolOutput};
+use crate::{guard, parse, process, Tool, ToolContext, ToolError, ToolOutput};
 
 /// Bytes kept from each end of a stream. The model sees less; the rest is in
 /// the saved output.
@@ -187,6 +187,14 @@ pub(crate) fn command_for(command: &str, secrets: &[String]) -> Command {
             shell.env_remove(name);
         }
     }
+    if is_read_only_command(command) {
+        // It runs without being asked about, so it may only look.
+        shell
+            .envs(guard::config_env(guard::LOOKING))
+            .env("GIT_OPTIONAL_LOCKS", "0");
+    } else if guard::runs_git(command) {
+        shell.envs(guard::config_env(&[guard::BARE]));
+    }
     shell
 }
 
@@ -244,6 +252,9 @@ impl Tool for RunCommand {
             background: bool,
         }
         let i: Input = parse(&input)?;
+        if guard::runs_git(&i.command) {
+            guard::check(ctx.workspace()?.root()).map_err(ToolError::Failed)?;
+        }
         if i.background {
             let id = ctx
                 .processes
