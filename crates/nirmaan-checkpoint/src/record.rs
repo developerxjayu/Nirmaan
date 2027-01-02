@@ -360,6 +360,22 @@ impl Recorder {
         self.checkpoints.open(&self.workspace).await
     }
 
+    /// The largest file that is saved, in bytes.
+    pub fn largest(&self) -> u64 {
+        self.checkpoints.settings.max_file_bytes
+    }
+
+    /// Whether this task's undo point has every one of `files`, and undo would
+    /// put each back rather than leave it for the user. Ask this before
+    /// promising that something thrown away can be brought back.
+    pub async fn holds(&self, files: &[&str]) -> bool {
+        let state = self.state.lock().await;
+        !state.off
+            && files
+                .iter()
+                .all(|f| state.before.contains_key(*f) && !state.mixed.contains(*f))
+    }
+
     /// Something worth telling the user, once.
     pub async fn take_notice(&self) -> Option<String> {
         self.state.lock().await.notice.take()

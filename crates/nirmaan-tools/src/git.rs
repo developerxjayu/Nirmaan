@@ -1,6 +1,7 @@
 //! The `git` tool looks at the repository; `git_write` changes it. Neither can
 //! force a push, skip hooks or throw work away unasked.
 
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -854,9 +855,102 @@ async fn push(ctx: &ToolContext, i: &Write) -> Result<String, ToolError> {
     ))
 }
 
+/// What `restore` would throw away, as things stand now.
+struct Discard {
+    files: Vec<String>,
+    /// Files undo cannot bring back, each with why.
+    unsaved: Vec<(String, &'static str)>,
+    /// Files with a staged version that is neither in the folder nor in the
+    /// last commit, each with where git has it.
+    staged: Vec<(String, String)>,
+    /// Files in a merge conflict, which restoring settles.
+    conflicted: Vec<String>,
+    /// Changes when any of the above, or any file's content, does.
+    state: u64,
+}
+
+impl Discard {
+    /// What the user is asked.
+    fn question(&self, undo: bool) -> String {
+        let mut text = format!("Discard uncommitted changes to {}", self.files.join(", "));
+        if !undo {
+            text.push_str("\nThere is no undo for this.");
+        } else if self.unsaved.is_empty() && self.staged.is_empty() && self.conflicted.is_empty() {
+            text.push_str(" (/undo brings them back)");
+        } else {
+            let saved: Vec<&str> = self.saved().collect();
+            if !saved.is_empty() {
+                text.push_str(&format!("\n/undo brings back {}.", saved.join(", ")));
+            }
+            for (file, why) in &self.unsaved {
+                text.push_str(&format!("\nGone for good: {file} ({why})."));
+            }
+        }
+        for (file, id) in &self.staged {
+            text.push_str(&format!(
+                "\nAlso discarded: what is staged for {file}, which /undo does not restore (git \
+                 keeps it for a while as {id})."
+            ));
+        }
+        for file in &self.conflicted {
+            text.push_str(&format!(
+                "\nAlso dropped: the merge conflict in {file}, keeping the last commit's version."
+            ));
+        }
+        text
+    }
+
+    /// The files undo should end up holding.
+    fn saved(&self) -> impl Iterator<Item = &str> {
+        self.files
+            .iter()
+            .filter(|f| !self.unsaved.iter().any(|(name, _)| name == *f))
+            .map(String::as_str)
+    }
+}
+
+/// Restoring `file` must not remove anything git does not have: a folder where
+/// the file was, or a file or link where one of its folders was.
+fn in_the_way(root: &Path, file: &str) -> Result<(), ToolError> {
+    let refuse = |what: String| {
+        Err(ToolError::Failed(format!(
+            "{what}, and restoring would delete it. Nothing was changed; move it out of the way \
+             first, or ask the user to."
+        )))
+    };
+    let full = root.join(file);
+    let folder = full.symlink_metadata().is_ok_and(|m| m.is_dir());
+    if folder && std::fs::read_dir(&full).is_ok_and(|mut inside| inside.next().is_some()) {
+        return refuse(format!(
+            "`{file}` is now a folder or a submodule with files in it"
+        ));
+    }
+    for above in Path::new(file).ancestors().skip(1) {
+        if above.as_os_str().is_empty() {
+            break;
+        }
+        let there = root.join(above).symlink_metadata();
+        if there.is_ok_and(|m| !m.is_dir()) {
+            return refuse(format!(
+                "`{}` is now a file or a link where `{file}` had a folder",
+                above.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Entries as git lists them: what is before the tab, and the name after it.
+fn entries(listing: &str) -> impl Iterator<Item = (Vec<&str>, &str)> {
+    listing
+        .split('\0')
+        .filter_map(|record| record.split_once('\t'))
+        .map(|(about, name)| (about.split(' ').collect(), name))
+}
+
 /// Files whose uncommitted changes `restore` would discard. New files are left
 /// alone: there is no earlier version to go back to.
-fn to_restore(ctx: &ToolContext, i: &Write) -> Result<Vec<String>, ToolError> {
+fn to_discard(ctx: &ToolContext, i: &Write) -> Result<Discard, ToolError> {
     let root = ctx.workspace()?.root();
     let paths = i.some_paths(ctx)?;
     let specs: Vec<&str> = paths.iter().map(String::as_str).collect();
@@ -878,17 +972,110 @@ fn to_restore(ctx: &ToolContext, i: &Write) -> Result<Vec<String>, ToolError> {
             "`{name}` looks like a credential file; restore it by hand"
         )));
     }
-    Ok(files)
+    for file in &files {
+        in_the_way(root, file)?;
+    }
+    let listing = |args: &[&str]| {
+        let mut all = args.to_vec();
+        all.push("--");
+        all.extend(files.iter().map(String::as_str));
+        query(root, &all).map_err(ToolError::Failed)
+    };
+    let index = listing(&["ls-files", "-s", "-z"])?;
+    // Names as this folder sees them, which `ls-tree` also gives by default.
+    let committed = listing(&["ls-tree", "-z", "-l", "HEAD"])?;
+    let edited = listing(&["diff-files", "--name-only", "-z", "--relative"])?;
+    let edited: Vec<&str> = edited.split('\0').collect();
+    let limit = ctx.checkpoint.as_ref().map(|c| c.largest());
+
+    let mut state = std::hash::DefaultHasher::new();
+    let (mut unsaved, mut staged, mut conflicted) = (Vec::new(), Vec::new(), Vec::new());
+    index.hash(&mut state);
+    for file in &files {
+        let full = root.join(file);
+        let meta = full.symlink_metadata();
+        let content = match &meta {
+            Ok(m) if m.is_symlink() => std::fs::read_link(&full)
+                .map(|to| to.into_os_string().into_encoded_bytes())
+                .ok(),
+            Ok(m) if m.is_file() => std::fs::read(&full).ok(),
+            _ => None,
+        };
+        (file, &content).hash(&mut state);
+
+        let last = entries(&committed).find(|(_, name)| name == file);
+        // mode, type, id, then the size padded with spaces.
+        let size = |about: &[&str]| about.last().and_then(|s| s.parse::<u64>().ok());
+        if let Some(limit) = limit {
+            let here = meta.as_ref().ok().filter(|m| m.is_file()).map(|m| m.len());
+            if here.is_some_and(|bytes| bytes > limit) {
+                unsaved.push((file.clone(), "too large for undo"));
+            } else if last
+                .as_ref()
+                .and_then(|(about, _)| size(about))
+                .is_some_and(|bytes| bytes > limit)
+            {
+                unsaved.push((file.clone(), "its committed version is too large for undo"));
+            }
+        }
+        let held = entries(&index).find(|(_, name)| name == file);
+        if let Some((about, _)) = held {
+            // mode, id, stage.
+            if let [_, id, stage] = about[..] {
+                let as_committed = last.as_ref().is_some_and(|(l, _)| l.get(2) == Some(&id));
+                if stage != "0" {
+                    conflicted.push(file.clone());
+                } else if !as_committed && edited.contains(&file.as_str()) {
+                    staged.push((file.clone(), id.chars().take(12).collect()));
+                }
+            }
+        }
+    }
+    Ok(Discard {
+        state: state.finish(),
+        files,
+        unsaved,
+        staged,
+        conflicted,
+    })
 }
 
 async fn restore(ctx: &ToolContext, i: &Write) -> Result<ToolOutput, ToolError> {
     let root = ctx.workspace()?.root();
-    let files = to_restore(ctx, i)?;
+    let shown = ctx.session.discard.lock().expect("discard").take();
+    let plan = to_discard(ctx, i)?;
+    // Only what was asked about goes; anything newer is asked about again.
+    if shown != Some(plan.state) {
+        return Err(ToolError::Failed(
+            "those files changed after the user was asked, so nothing was discarded. Call \
+             `restore` again to ask about them as they are now."
+                .into(),
+        ));
+    }
+    if let Some(checkpoint) = &ctx.checkpoint {
+        let saved: Vec<&str> = plan.saved().collect();
+        if !checkpoint.holds(&saved).await {
+            return Err(ToolError::Failed(
+                "undo could not save those files, so nothing was discarded. The user can run \
+                 `git restore` themselves if the changes are not wanted."
+                    .into(),
+            ));
+        }
+    }
+    let files = &plan.files;
     let before: Vec<String> = files
         .iter()
         .map(|f| read_text(&root.join(f)).unwrap_or_default())
         .collect();
-    let mut args = vec!["restore", "--source=HEAD", "--staged", "--worktree", "--"];
+    let mut args = vec![
+        "restore",
+        "--source=HEAD",
+        "--staged",
+        "--worktree",
+        // A setting can otherwise send this into submodules.
+        "--no-recurse-submodules",
+        "--",
+    ];
     args.extend(files.iter().map(String::as_str));
     act(ctx, &args).await?;
     let changes = files
@@ -901,8 +1088,12 @@ async fn restore(ctx: &ToolContext, i: &Write) -> Result<ToolOutput, ToolError> 
             change(file, "restored", &before, &after)
         })
         .collect();
+    let mut content = format!("Restored to the last commit: {}", files.join(", "));
+    for (file, id) in &plan.staged {
+        content.push_str(&format!("\nWhat was staged for {file} was {id}."));
+    }
     Ok(ToolOutput {
-        content: format!("Restored to the last commit: {}", files.join(", ")),
+        content,
         changes,
         ..Default::default()
     })
@@ -987,17 +1178,13 @@ impl Tool for GitWrite {
                 }]);
             }
             "restore" => {
-                let files = to_restore(ctx, &i)?;
-                let undo = if ctx.checkpoint.is_some() {
-                    " (/undo brings them back)"
-                } else {
-                    ""
-                };
+                let plan = to_discard(ctx, &i)?;
+                *ctx.session.discard.lock().expect("discard") = Some(plan.state);
                 let mut actions = vec![Action::Discard {
-                    what: format!("Discard uncommitted changes to {}{undo}", list(&files)),
+                    what: plan.question(ctx.checkpoint.is_some()),
                 }];
                 // Declared as writes too, so undo records what is thrown away.
-                for file in &files {
+                for file in &plan.files {
                     let resolved = ctx.resolve(file)?;
                     actions.push(Action::Write {
                         path: resolved.path,
@@ -1050,13 +1237,18 @@ impl Tool for GitWrite {
             }
             "switch" => {
                 let name = i.branch(root)?;
-                let args: &[&str] = if i.create {
-                    &["switch", "--create", name]
-                } else {
-                    &["switch", name]
-                };
+                let mut args = vec![
+                    "switch",
+                    // Otherwise an ignored file is replaced without a word.
+                    "--no-overwrite-ignore",
+                    "--no-recurse-submodules",
+                ];
+                if i.create {
+                    args.push("--create");
+                }
+                args.push(name);
                 // git itself refuses if this would overwrite local changes.
-                act(ctx, args).await?;
+                act(ctx, &args).await?;
                 let status = look(ctx, &["status", "--short", "--branch"]).await?;
                 format!("Now on {name}\n{status}")
             }

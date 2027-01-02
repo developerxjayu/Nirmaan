@@ -350,7 +350,7 @@ async fn branches_and_restore() {
     assert!(repo
         .asked()
         .iter()
-        .any(|a| a == "Discard uncommitted changes to a.txt"));
+        .any(|a| a == "Discard uncommitted changes to a.txt\nThere is no undo for this."));
 
     let error = repo
         .change(json!({"action": "restore", "paths": ["new.txt"]}))
@@ -541,4 +541,169 @@ async fn an_unasked_git_command_runs_no_hooks() {
     }
     assert!(repo.asked().is_empty(), "{:?}", repo.asked());
     assert!(!marker.exists());
+}
+
+/// Runs something while the user is deciding, as an editor would, and says yes.
+struct Busy {
+    asked: Mutex<Vec<String>>,
+    meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+#[async_trait]
+impl Interactor for Busy {
+    async fn approve(&self, action: &str) -> Approval {
+        self.asked.lock().unwrap().push(action.into());
+        if let Some(change) = self.meanwhile.lock().unwrap().take() {
+            change();
+        }
+        Approval::Once
+    }
+    async fn ask(&self, _: Question) -> Option<Vec<String>> {
+        None
+    }
+}
+
+fn restore(paths: &[&str]) -> Value {
+    json!({"action": "restore", "paths": paths})
+}
+
+#[tokio::test]
+async fn restore_discards_only_what_was_asked_about() {
+    let mut repo = Repo::new(Approval::Once);
+    for name in ["src/a.txt", "src/b.txt"] {
+        repo.put(name, "committed\n");
+    }
+    git(&repo.work(), &["add", "src"]);
+    git(&repo.work(), &["commit", "-m", "src"]);
+    repo.put("src/a.txt", "to be thrown away\n");
+    // The user saves another file in the folder while the question is up.
+    let other = repo.work().join("src/b.txt");
+    let user = Arc::new(Busy {
+        asked: Mutex::default(),
+        meanwhile: Mutex::new(Some(Box::new(move || {
+            std::fs::write(other, "the user's new work\n").unwrap()
+        }))),
+    });
+    repo.ctx.interactor = user.clone();
+
+    let error = repo.change(restore(&["src"])).await.unwrap_err();
+    assert!(
+        error.contains("changed after the user was asked"),
+        "{error}"
+    );
+    let read = |name: &str| std::fs::read_to_string(repo.work().join(name)).unwrap();
+    assert_eq!(read("src/a.txt"), "to be thrown away\n");
+    assert_eq!(read("src/b.txt"), "the user's new work\n");
+
+    // Asked again, the question names both.
+    repo.change(restore(&["src"])).await.unwrap();
+    let asked = user.asked.lock().unwrap().last().unwrap().clone();
+    assert!(asked.contains("src/a.txt, src/b.txt"), "{asked}");
+    assert_eq!(read("src/b.txt"), "committed\n");
+}
+
+#[tokio::test]
+async fn restore_never_deletes_what_git_does_not_have() {
+    let repo = Repo::new(Approval::Once);
+    repo.put("notes", "committed\n");
+    repo.put("dir/a.txt", "committed\n");
+    git(&repo.work(), &["add", "notes", "dir"]);
+    git(&repo.work(), &["commit", "-m", "files"]);
+    // A folder where a file was, and a file where a folder was.
+    std::fs::remove_file(repo.work().join("notes")).unwrap();
+    repo.put("notes/mine.txt", "not in git\n");
+    std::fs::remove_dir_all(repo.work().join("dir")).unwrap();
+    repo.put("dir", "also not in git\n");
+
+    for path in ["notes", "dir/a.txt"] {
+        let error = repo.change(restore(&[path])).await.unwrap_err();
+        assert!(error.contains("would delete it"), "{path}: {error}");
+    }
+    assert!(repo.work().join("notes/mine.txt").exists());
+    assert!(repo.work().join("dir").is_file());
+    assert!(repo.asked().is_empty(), "nothing to ask about");
+}
+
+/// Gives the repository an undo store, and a way to use it.
+fn with_undo(repo: &mut Repo, largest: u64) -> nirmaan_tools::Checkpoints {
+    let checkpoints = nirmaan_tools::Checkpoints {
+        base: repo.base.path().join("undo"),
+        home: None,
+        settings: nirmaan_checkpoint::Settings {
+            max_file_bytes: largest,
+            ..Default::default()
+        },
+    };
+    let root = repo.ctx.workspace.as_ref().unwrap().root().to_path_buf();
+    repo.ctx.checkpoint = Some(Arc::new(checkpoints.recorder(&root, "s", "task")));
+    checkpoints
+}
+
+#[tokio::test]
+async fn restore_says_what_undo_cannot_bring_back() {
+    let mut repo = Repo::new(Approval::Once);
+    repo.put("small.txt", "committed\n");
+    repo.put("big.csv", "a\n");
+    git(&repo.work(), &["add", "small.txt", "big.csv"]);
+    git(&repo.work(), &["commit", "-m", "data"]);
+    // One file has a staged version that differs from the file itself.
+    repo.put("small.txt", "staged only\n");
+    git(&repo.work(), &["add", "small.txt"]);
+    repo.put("small.txt", "in the folder\n");
+    repo.put("big.csv", &"x\n".repeat(600));
+    let checkpoints = with_undo(&mut repo, 1_000);
+
+    let out = repo
+        .change(restore(&["small.txt", "big.csv"]))
+        .await
+        .unwrap();
+    let asked = repo.asked().pop().unwrap();
+    assert!(asked.contains("/undo brings back small.txt."), "{asked}");
+    assert!(
+        asked.contains("Gone for good: big.csv (too large for undo)."),
+        "{asked}"
+    );
+    assert!(asked.contains("what is staged for small.txt"), "{asked}");
+    // The staged version can still be read back, by the name given.
+    let id = out
+        .split("What was staged for small.txt was ")
+        .nth(1)
+        .unwrap()
+        .trim_end_matches('.');
+    assert_eq!(git(&repo.work(), &["cat-file", "-p", id]), "staged only");
+
+    // And undo really does bring back the file it promised.
+    let done = repo.ctx.checkpoint.as_ref().unwrap().finish().await;
+    let point = done.unwrap().expect("an undo point");
+    let shadow = checkpoints.open(&repo.work()).await.unwrap();
+    shadow
+        .apply(&point, nirmaan_checkpoint::Direction::Undo)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(repo.work().join("small.txt")).unwrap(),
+        "in the folder\n"
+    );
+}
+
+#[tokio::test]
+async fn switching_does_not_replace_an_ignored_file() {
+    let repo = Repo::new(Approval::Once);
+    git(&repo.work(), &["switch", "--create", "other"]);
+    repo.put("local.conf", "from the other branch\n");
+    git(&repo.work(), &["add", "local.conf"]);
+    git(&repo.work(), &["commit", "-m", "conf"]);
+    git(&repo.work(), &["switch", "main"]);
+    repo.put(".gitignore", "local.conf\n");
+    repo.put("local.conf", "the user's own settings\n");
+
+    let error = repo
+        .change(json!({"action": "switch", "branch": "other"}))
+        .await
+        .unwrap_err();
+    assert!(error.contains("local.conf"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(repo.work().join("local.conf")).unwrap(),
+        "the user's own settings\n"
+    );
 }

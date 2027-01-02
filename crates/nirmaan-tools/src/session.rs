@@ -12,6 +12,8 @@ pub struct SessionState {
     /// Held while something is in front of the user, so only one ever is.
     pub(crate) asking: Arc<tokio::sync::Mutex<()>>,
     pub files: Files,
+    /// What the user was last asked to throw away, so that exactly that goes.
+    pub(crate) discard: Mutex<Option<u64>>,
 }
 
 impl SessionState {
@@ -22,6 +24,7 @@ impl SessionState {
             approvals: self.approvals.clone(),
             asking: self.asking.clone(),
             files: Files::default(),
+            discard: Mutex::default(),
         }
     }
 }
