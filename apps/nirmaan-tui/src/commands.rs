@@ -13,6 +13,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use tokio::sync::oneshot;
 
 use crate::app::{App, Request};
+use crate::providers::{self, Manage};
 use crate::web::{self, KeyTarget};
 
 pub const COMMANDS: &[(&str, &str)] = &[
@@ -70,6 +71,7 @@ pub enum Act {
     Thinking(String, String, Option<usize>, ThinkingStyle),
     AddProvider,
     ProviderKind(String, ProviderKind),
+    Manage(Manage),
     NewSession,
     AllSessions,
     Rename,
@@ -115,6 +117,9 @@ pub enum Page {
     Service(Service),
     Keys,
     Key(KeyTarget),
+    Providers,
+    Provider(String),
+    Model(String),
 }
 
 pub struct Menu {
@@ -126,7 +131,7 @@ pub struct Menu {
 }
 
 impl Menu {
-    fn new(title: impl Into<String>, items: Vec<(String, String, Act)>) -> Self {
+    pub(crate) fn new(title: impl Into<String>, items: Vec<(String, String, Act)>) -> Self {
         Self {
             title: title.into(),
             items,
@@ -184,6 +189,9 @@ pub enum Field {
     WebResults,
     WebUrl(Service),
     WebEnv(Service),
+    EditUrl(String),
+    EditKeyVariable(String),
+    EditWindow(String),
 }
 
 pub struct Prompt {
@@ -334,6 +342,9 @@ fn build(app: &mut App, page: &Page) -> Menu {
         Page::Service(service) => web::service_menu(app, *service),
         Page::Keys => web::keys_menu(app),
         Page::Key(target) => web::key_menu(app, target),
+        Page::Providers => providers::list(app),
+        Page::Provider(name) => providers::provider(app, name),
+        Page::Model(key) => providers::entry(app, key),
     }
 }
 
@@ -381,6 +392,11 @@ fn model_menu(app: &App) -> Menu {
         "Add a provider…".into(),
         "Any supported or OpenAI-compatible API".into(),
         Act::AddProvider,
+    ));
+    items.push((
+        "Manage providers…".into(),
+        "Test, change or remove providers and models".into(),
+        Act::Manage(Manage::List),
     ));
     items.push((
         "API keys…".into(),
@@ -788,6 +804,7 @@ fn choose(app: &mut App, act: Act) {
                 Field::ProviderUrl(provider),
             ));
         }
+        Act::Manage(act) => providers::choose(app, act),
         Act::NewSession => app.new_session(),
         Act::AllSessions => app.open_sidebar(),
         Act::Rename => match app.current_session().map(String::from) {
@@ -1025,6 +1042,12 @@ fn submit_prompt(app: &mut App, field: Field, value: String) {
             if value.is_empty() || value.contains(['/', ' ']) {
                 return app.notice("The name cannot be empty or contain spaces or /.");
             }
+            if app.config.providers.iter().any(|p| p.name == value) {
+                return app.notice(format!(
+                    "There is already a provider called {value}. Change it under /model, \
+                     Manage providers."
+                ));
+            }
             let items = ProviderKind::ALL
                 .iter()
                 .map(|k| {
@@ -1067,6 +1090,9 @@ fn submit_prompt(app: &mut App, field: Field, value: String) {
             } else {
                 choose(app, Act::ModelSource(name));
             }
+        }
+        field @ (Field::EditUrl(_) | Field::EditKeyVariable(_) | Field::EditWindow(_)) => {
+            providers::submit(app, field, &value)
         }
         Field::ApiKey(target) => web::save_key(app, &target, &value),
         Field::NewProviderKey(name, target) => {
@@ -1124,8 +1150,8 @@ pub fn overlay_key(app: &mut App, key: KeyEvent) {
                 }
                 KeyCode::Down if count > 0 => menu.selected = (menu.selected + 1) % count,
                 KeyCode::Enter => {
-                    if let Some((_, _, act)) = menu.visible().get(menu.selected) {
-                        let act = act.clone();
+                    if let Some((label, _, act)) = menu.visible().get(menu.selected) {
+                        let (label, act) = (label.clone(), act.clone());
                         // Submenus keep their parent so Esc goes back.
                         let parent = matches!(
                             act,
@@ -1150,8 +1176,15 @@ pub fn overlay_key(app: &mut App, key: KeyEvent) {
                                 | Act::KeyEdit(_)
                                 | Act::KeyRemove(_)
                                 | Act::ConfirmKeyRemove(_)
-                        );
+                        ) || matches!(&act, Act::Manage(manage) if manage.keeps_menu());
                         if parent {
+                            // Come back to the whole list, on the entry taken.
+                            menu.filter.clear();
+                            menu.selected = menu
+                                .items
+                                .iter()
+                                .position(|(l, _, _)| *l == label)
+                                .unwrap_or(0);
                             app.overlays.push(overlay);
                             return choose(app, act);
                         }

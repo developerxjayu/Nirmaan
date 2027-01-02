@@ -23,7 +23,7 @@ target platforms), Blocked. **Nothing is Completed yet.**
 | Providers: Anthropic, Chat Completions | Tested | Fake server only. **No real model API call made** |
 | Gemini, OpenRouter, Ollama specifics | Implemented | |
 | Model discovery, add provider and model | Tested | Fake server |
-| Edit, delete and connectivity test for providers/models | Not Started | Re-adding a name replaces it |
+| Edit, delete and connectivity test for providers/models | Tested | Fake server only. No renaming |
 | Sessions: new, switch, search, rename, delete, export | Tested | |
 | Project notes | Tested | Inspect and delete; no edit |
 | Headless `nirmaan run` | Tested | |

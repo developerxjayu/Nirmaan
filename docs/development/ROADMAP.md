@@ -13,4 +13,4 @@ Next, in order:
    pull requests and issues through `gh`. Never discards your changes.
 3. **Safety:** command sandbox, allow and deny rules.
 4. **Extensibility:** MCP, skills.
-5. **Polish:** markdown rendering, themes, provider editing, media attachments.
+5. **Polish:** markdown rendering, themes, media attachments.

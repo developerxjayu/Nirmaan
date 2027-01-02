@@ -2,6 +2,7 @@
 
 mod app;
 mod commands;
+mod providers;
 mod repo;
 mod tasks;
 mod text;

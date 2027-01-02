@@ -565,3 +565,123 @@ fn plan_alone_changes_the_mode_and_init_needs_to_write() {
     find(&screen(&mut app, 100, 30), "switch to build mode");
     assert!(app.running.is_none());
 }
+
+/// Type `filter` into the open menu and take the first match.
+fn pick(app: &mut App, filter: &str) {
+    command(app, filter);
+}
+
+fn saved(dir: &std::path::Path) -> Config {
+    Config::load(&dir.join("state/config.toml")).unwrap()
+}
+
+#[test]
+fn removing_a_provider_asks_first_and_leaves_nothing_pointing_at_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    app.config
+        .agents
+        .insert("review".into(), app.config.model.clone());
+    let account = app.config.providers[0].account();
+    app.secrets.save(&account, "sk-test-0123456789").unwrap();
+    command(&mut app, "/model");
+    pick(&mut app, "Manage");
+    pick(&mut app, "anthropic");
+    pick(&mut app, "Remove this");
+    find(
+        &screen(&mut app, 100, 30),
+        "with its 1 model(s) and delete its saved API key",
+    );
+    // Enter alone cancels.
+    press(&mut app, KeyCode::Enter);
+    assert!(app.config.providers.iter().any(|p| p.name == "anthropic"));
+    assert!(app.secrets.saved(&account));
+
+    command(&mut app, "/model");
+    pick(&mut app, "Manage");
+    pick(&mut app, "anthropic");
+    pick(&mut app, "Remove this");
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    let config = saved(dir.path());
+    assert!(!config.providers.iter().any(|p| p.name == "anthropic"));
+    assert!(config.models.is_empty() && config.agents.is_empty());
+    assert!(!app.secrets.saved(&account));
+    let lines = screen(&mut app, 100, 40);
+    find(&lines, "No model is left");
+    find(&lines, "Manage providers");
+}
+
+#[test]
+fn an_empty_provider_list_stays_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.providers.clear();
+    config.models.clear();
+    let path = dir.path().join("config.toml");
+    config.save(&path).unwrap();
+    let loaded = Config::load(&path).unwrap();
+    assert!(loaded.providers.is_empty() && loaded.models.is_empty());
+}
+
+#[test]
+fn a_providers_address_and_models_can_be_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    let account = app.config.providers[0].account();
+    app.secrets.save(&account, "sk-test-0123456789").unwrap();
+    command(&mut app, "/model");
+    pick(&mut app, "Manage");
+    pick(&mut app, "anthropic");
+    pick(&mut app, "Server address");
+    for _ in 0..60 {
+        press(&mut app, KeyCode::Backspace);
+    }
+    command(&mut app, "https://proxy.example.com/v1/");
+    assert_eq!(
+        saved(dir.path()).providers[0].base_url.as_deref(),
+        Some("https://proxy.example.com/v1")
+    );
+    let lines = screen(&mut app, 100, 40);
+    find(&lines, "will not be sent to this one");
+    // The menu beneath shows the new address.
+    find(&lines, "https://proxy.example.com/v1");
+
+    // A key pasted where a variable's name belongs is not kept.
+    pick(&mut app, "Key variable");
+    for _ in 0..40 {
+        press(&mut app, KeyCode::Backspace);
+    }
+    command(&mut app, "sk-pasted-by-mistake");
+    let text = std::fs::read_to_string(dir.path().join("state/config.toml")).unwrap();
+    assert!(!text.contains("pasted"), "{text}");
+    find(&screen(&mut app, 100, 40), "not the key");
+
+    pick(&mut app, "claude-sonnet");
+    pick(&mut app, "Context window");
+    command(&mut app, "200k");
+    assert_eq!(saved(dir.path()).models[0].context_window, Some(200_000));
+    pick(&mut app, "Reasoning control");
+    pick(&mut app, "budget");
+    assert!(!saved(dir.path()).models[0].thinking.levels().is_empty());
+    // Back on the model's page.
+    find(&screen(&mut app, 100, 40), "Test this model");
+}
+
+#[tokio::test]
+async fn a_failed_connection_test_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    let (requests, mut answers) = unbounded_channel();
+    app.requests = requests;
+    with_model(&mut app);
+    command(&mut app, "/model");
+    pick(&mut app, "Manage");
+    pick(&mut app, "local");
+    pick(&mut app, "Test connection");
+    assert!(app.overlays.is_empty(), "the answer must be visible");
+    let Some(Request::Notice(said)) = answers.recv().await else {
+        panic!("no answer");
+    };
+    assert!(said.starts_with("local/m: failed: "), "{said}");
+}
