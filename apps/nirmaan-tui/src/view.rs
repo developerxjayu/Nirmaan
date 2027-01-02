@@ -317,7 +317,12 @@ fn transcript(app: &App, total: usize) -> Vec<Row> {
 }
 
 /// The bottom panel for whichever overlay is on top.
-fn overlay_lines(app: &App, overlay: &Overlay, total: usize) -> (Vec<Line<'static>>, usize) {
+fn overlay_lines(
+    app: &App,
+    overlay: &Overlay,
+    total: usize,
+    height: usize,
+) -> (Vec<Line<'static>>, usize) {
     let heading = |text: &str| -> Vec<Line<'static>> {
         let mut lines: Vec<Line> = wrap(text, total)
             .into_iter()
@@ -365,17 +370,48 @@ fn overlay_lines(app: &App, overlay: &Overlay, total: usize) -> (Vec<Line<'stati
                 .collect();
             (heading(&p.title), body, 0, "enter confirm · esc cancel")
         }
-        Overlay::Approval(action, _, selected, choices) => {
-            // The whole command must be readable before it is approved.
-            let rows: Vec<(String, String)> = choices
+        Overlay::Approval(ask) => {
+            let rows: Vec<(String, String)> = ask
+                .choices
                 .iter()
                 .map(|(l, _)| (l.to_string(), String::new()))
                 .collect();
-            let (body, start) = table(&rows, Some(*selected), true, total);
-            let mut head = heading("Permission needed");
-            head.extend(wrap(action, total).into_iter().map(Line::raw));
-            head.push(Line::default());
-            let hint = match choices.len() {
+            let (body, start) = table(&rows, Some(ask.selected), true, total);
+            // A small screen gives up the heading and gaps before the text.
+            let roomy = height >= body.len() + 10;
+            let mut head = if roomy {
+                heading("Permission needed")
+            } else {
+                Vec::new()
+            };
+            // The whole command must be readable before it is approved, so a
+            // long one is scrolled, from its start.
+            let text = wrap(&nirmaan_core::for_approval(&ask.action), total);
+            let around = head.len() + body.len() + if roomy { 3 } else { 2 };
+            let room = height.saturating_sub(around);
+            if text.len() <= room {
+                ask.scroll.set(0);
+                ask.page.set(0);
+                head.extend(text.into_iter().map(Line::raw));
+            } else {
+                let page = room.saturating_sub(1).max(1);
+                let scroll = ask.scroll.get().min(text.len().saturating_sub(page));
+                ask.scroll.set(scroll);
+                ask.page.set(page);
+                let below = text.len() - (scroll + page).min(text.len());
+                head.extend(text.into_iter().skip(scroll).take(page).map(Line::raw));
+                let marker = match below {
+                    0 => "▲ end of the request · PgUp to go back".to_string(),
+                    1 => "▼ 1 more line · PgDn to read it".to_string(),
+                    more => format!("▼ {more} more lines · PgDn to read them"),
+                };
+                let style = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+                head.push(Line::styled(fit(&marker, total), style));
+            }
+            if roomy {
+                head.push(Line::default());
+            }
+            let hint = match ask.choices.len() {
                 2 => "y allow · n or esc deny · asked every time",
                 _ => "y once · a session · n or esc deny",
             };
@@ -409,7 +445,10 @@ fn overlay_lines(app: &App, overlay: &Overlay, total: usize) -> (Vec<Line<'stati
     let _ = app;
     let start = start + lines.len();
     lines.extend(body);
-    lines.push(Line::default());
+    // The permission dialog has measured itself to the line.
+    if !matches!(overlay, Overlay::Approval(_)) || height > lines.len() + 1 {
+        lines.push(Line::default());
+    }
     lines.push(footer(hint));
     (lines, start)
 }
@@ -588,8 +627,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let mut bottom: Vec<Line> = Vec::new();
     let mut cursor = None;
     if let Some(overlay) = app.overlays.last() {
-        let (lines, start) = overlay_lines(app, overlay, inner);
         let height = (area.height as usize).saturating_sub(status.len() + 2);
+        let (lines, start) = overlay_lines(app, overlay, inner, height);
         let panel = Style::new().bg(PANEL);
         bottom = window(lines, start, height)
             .into_iter()

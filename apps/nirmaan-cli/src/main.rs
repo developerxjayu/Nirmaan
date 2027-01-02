@@ -202,7 +202,8 @@ fn printable(text: &str) -> String {
 }
 
 async fn answer_to(action: &str, choices: &str) -> Option<String> {
-    let question = format!("\n{}\nAllow? {choices}: ", printable(action));
+    let action = nirmaan_core::for_approval(action);
+    let question = format!("\n{action}\nAllow? {choices}: ");
     tokio::task::spawn_blocking(move || read_line(question))
         .await
         .ok()

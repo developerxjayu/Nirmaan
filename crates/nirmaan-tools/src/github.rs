@@ -502,11 +502,8 @@ impl Post {
         };
         let title = self.title.as_deref().unwrap_or("").trim();
         let body = self.body.as_deref().unwrap_or("").trim();
-        let mut shown: String = body.chars().take(600).collect();
-        if shown.len() < body.len() {
-            shown.push_str(" …");
-        }
-        Ok([what.as_str(), title, &shown]
+        // All of it: what is posted under the user's name is what they approve.
+        Ok([what.as_str(), title, body]
             .into_iter()
             .filter(|t| !t.is_empty())
             .collect::<Vec<_>>()

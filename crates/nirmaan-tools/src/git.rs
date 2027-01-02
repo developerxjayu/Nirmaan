@@ -974,7 +974,7 @@ impl Tool for GitWrite {
                 } else {
                     list(&paths)
                 };
-                let message: String = i.message()?.chars().take(400).collect();
+                let message = i.message()?;
                 format!("Commit {files}\n{message}")
             }
             "branch" => format!("Create the branch `{}`", i.branch(root)?),

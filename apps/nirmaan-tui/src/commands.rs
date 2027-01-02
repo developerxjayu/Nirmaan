@@ -1,5 +1,6 @@
 //! Slash commands, menus, prompts and the two dialogs the engine can open.
 
+use std::cell::Cell;
 use std::time::Instant;
 
 use nirmaan_agent::Direction;
@@ -240,8 +241,20 @@ pub type Choices = &'static [(&'static str, Approval)];
 pub enum Overlay {
     Menu(Menu),
     Prompt(Prompt),
-    Approval(String, Option<oneshot::Sender<Approval>>, usize, Choices),
+    Approval(Permission),
     Question(Ask),
+}
+
+/// A request for permission waiting for an answer.
+pub struct Permission {
+    pub action: String,
+    pub reply: Option<oneshot::Sender<Approval>>,
+    pub selected: usize,
+    pub choices: Choices,
+    /// The first line of a long `action` on screen, and how many lines the
+    /// screen had room for. Both are settled when it is drawn.
+    pub scroll: Cell<usize>,
+    pub page: Cell<usize>,
 }
 
 pub(crate) fn prompt(title: impl Into<String>, value: impl Into<String>, field: Field) -> Overlay {
@@ -1133,7 +1146,9 @@ pub fn overlay_key(app: &mut App, key: KeyEvent) {
         app.overlays.last(),
         Some(Overlay::Approval(..) | Overlay::Question(..))
     );
-    if dialog && app.guarded(key.code) {
+    // Moving through a long request answers nothing, so it needs no guard.
+    let reading = matches!(key.code, KeyCode::PageUp | KeyCode::PageDown);
+    if dialog && !reading && app.guarded(key.code) {
         return;
     }
     let Some(mut overlay) = app.overlays.pop() else {
@@ -1222,9 +1237,24 @@ pub fn overlay_key(app: &mut App, key: KeyEvent) {
             KeyCode::Char(c) => p.value.push(c),
             _ => {}
         },
-        Overlay::Approval(_, reply, selected, choices) => {
+        Overlay::Approval(Permission {
+            reply,
+            selected,
+            choices,
+            scroll,
+            page,
+            ..
+        }) => {
             let offered = |wanted| choices.iter().any(|(_, answer)| *answer == wanted);
             let decided = match key.code {
+                KeyCode::PageUp => {
+                    scroll.set(scroll.get().saturating_sub(page.get().max(1)));
+                    None
+                }
+                KeyCode::PageDown => {
+                    scroll.set(scroll.get().saturating_add(page.get().max(1)));
+                    None
+                }
                 KeyCode::Up => {
                     *selected = selected.saturating_sub(1);
                     None

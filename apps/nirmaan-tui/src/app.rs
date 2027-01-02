@@ -23,7 +23,9 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use crate::commands::{self, Act, Choices, Menu, Overlay, APPROVALS, COMMANDS, ONCE_APPROVALS};
+use crate::commands::{
+    self, Act, Choices, Menu, Overlay, Permission, APPROVALS, COMMANDS, ONCE_APPROVALS,
+};
 
 pub struct Options {
     pub config: Config,
@@ -813,8 +815,14 @@ impl App {
 
     fn ask_approval(&mut self, action: String, reply: oneshot::Sender<Approval>, choices: Choices) {
         self.guard = Some(Instant::now());
-        self.overlays
-            .push(Overlay::Approval(action, Some(reply), 0, choices));
+        self.overlays.push(Overlay::Approval(Permission {
+            action,
+            reply: Some(reply),
+            selected: 0,
+            choices,
+            scroll: Default::default(),
+            page: Default::default(),
+        }));
     }
 
     pub fn on_request(&mut self, request: Request) {
@@ -861,8 +869,8 @@ impl App {
                 }
             }
             Term::Mouse(mouse) => match mouse.kind {
-                MouseEventKind::ScrollUp => self.scroll += 3,
-                MouseEventKind::ScrollDown => self.scroll = self.scroll.saturating_sub(3),
+                MouseEventKind::ScrollUp => self.wheel(true),
+                MouseEventKind::ScrollDown => self.wheel(false),
                 MouseEventKind::Down(MouseButton::Left) => {
                     let hit = self.rows.iter().find(|(row, _)| *row == mouse.row);
                     if let (true, Some(&(_, target))) = (self.overlays.is_empty(), hit) {
@@ -937,6 +945,23 @@ impl App {
                 self.slash_dismissed = false;
                 self.focus = None;
             }
+        }
+    }
+
+    /// The wheel moves a long permission request if one is up, else the chat.
+    fn wheel(&mut self, up: bool) {
+        let step = |at: usize| {
+            if up {
+                at.saturating_sub(3)
+            } else {
+                at.saturating_add(3)
+            }
+        };
+        match self.overlays.last() {
+            Some(Overlay::Approval(ask)) => ask.scroll.set(step(ask.scroll.get())),
+            // The chat counts lines from the bottom.
+            _ if up => self.scroll += 3,
+            _ => self.scroll = self.scroll.saturating_sub(3),
         }
     }
 
