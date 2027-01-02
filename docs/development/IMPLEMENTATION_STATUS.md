@@ -34,9 +34,10 @@ target platforms), Blocked. **Nothing is Completed yet.**
 | `nirmaan update`, `/update` | Tested | Reports only; does not replace itself |
 | Git tools and `/git` | Tested | Real git against temporary repositories |
 | GitHub tools | Tested | Stand-in `gh` only. **Never run against GitHub** |
-| `/plan`, `/review`, `/debug`, `/theme`, `/attach-media` | Not Started | Plan exists as a mode |
+| Instruction files: yours, project, per folder | Tested | Folder files load for file tools, not shell commands |
+| `/init`, `/review`, `/plan`, `nirmaan init` | Tested | Fake model only: **review quality not judged with a real one** |
+| `/debug`, `/theme`, `/attach-media` | Not Started | |
 | Media attachment | Not Started | |
-| `nirmaan init` | Not Started | |
 | MCP, skills, plugins | Not Started | |
 | Command sandbox, allow/deny rules | Not Started | |
 

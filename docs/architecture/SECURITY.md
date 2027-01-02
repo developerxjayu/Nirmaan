@@ -47,6 +47,22 @@ or Deny. What a push or a post would send is shown first.
   as a command is treated as any command, which `unrestricted` does not ask
   about.
 
+## Instruction files
+
+They are text from the project, placed in the system prompt, so a repository you
+did not write can try to steer the model with one. What limits it:
+
+- Permissions are enforced by the program, not the prompt.
+- Only files named in [Workspaces](../user-guide/WORKSPACES.md#instruction-files)
+  are read, and only from your settings folder and the project. A link leading
+  outside, or to a credential file, is skipped.
+- Dependencies, build output, hidden folders, git-ignored folders and nested
+  repositories give no instructions.
+- Characters that hide or reorder text are removed, and a file cannot close its
+  own block.
+
+Read the instruction files of a project you do not trust before working in it.
+
 ## Web access
 
 - Cloud metadata and link-local addresses are never fetched.

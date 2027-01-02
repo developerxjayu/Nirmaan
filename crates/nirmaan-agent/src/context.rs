@@ -3,11 +3,12 @@
 //! See `docs/architecture/CONTEXT_MANAGEMENT.md`.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use nirmaan_core::config::Limits;
 use nirmaan_core::{Block, Event, Message, PlanStep, Role, StepStatus, ToolSpec};
+use nirmaan_permissions::Workspace;
 use nirmaan_providers::{ProviderError, Request};
 use nirmaan_store::Store;
 use nirmaan_tools::{patched_files, truncate, Registry, ToolContext};
@@ -15,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::delegate;
+use crate::instructions::{self, Folders};
 use crate::{prompt, Engine, Run, Stop};
 
 /// Marks text the harness wrote, so it is never mistaken for the user's words.
@@ -168,6 +170,22 @@ impl Context {
             tail: self.tail.clone(),
         })?;
         store.save_context(session, self.through, &saved)
+    }
+
+    /// Load the instructions of the folders this conversation has worked in,
+    /// oldest work first.
+    pub fn recall(&self, workspace: &Workspace, folders: &mut Folders) {
+        let digest = self.digest.iter();
+        let earlier = digest.flat_map(|d| d.read.iter().chain(&d.changed).cloned());
+        let recent = self.tail.iter().flat_map(|message| {
+            message
+                .tool_uses()
+                .into_iter()
+                .flat_map(|(_, name, input)| instructions::paths_in(&name, &input))
+        });
+        for path in earlier.chain(recent) {
+            folders.touch(&instructions::covering(workspace, &path));
+        }
     }
 
     pub fn push(&mut self, message: Message, seq: Option<i64>) {
@@ -762,16 +780,18 @@ impl Engine {
     }
 }
 
-/// Where a session's tokens go, for `/context`.
+/// Where a session's tokens go, for `/context`. `home` holds the user's own
+/// instruction file.
 pub fn report(
     store: &Store,
     tools: &Registry,
     ctx: &ToolContext,
     limits: &Limits,
     session: Option<&str>,
+    home: Option<&Path>,
 ) -> Result<String> {
     let delegates = limits.delegation && ctx.workspace.is_some();
-    let system = prompt::system(ctx, store, None, delegates, &[]);
+    let system = prompt::system(ctx, store, None, delegates, &[], "");
     let mut specs = tools.specs(ctx);
     if delegates {
         specs.push(delegate::spec(ctx.mode));
@@ -780,6 +800,12 @@ pub fn report(
         Some(session) => Context::load(store, session)?,
         None => Context::default(),
     };
+    let mut folders = Folders::default();
+    if let Some(workspace) = &ctx.workspace {
+        context.recall(workspace, &mut folders);
+    }
+    let files = instructions::gather(home, ctx.workspace.as_ref(), &folders);
+    let guidance = instructions::render(&files, &folders, limits.context_tokens);
     let (mut yours, mut replies, mut work) = (0, 0, 0);
     for message in &context.tail {
         for block in &message.blocks {
@@ -796,7 +822,8 @@ pub fn report(
         .as_ref()
         .map_or(0, |d| estimate(&[d.render()]));
     let rows = [
-        ("System prompt and guidance", system.len() / 4),
+        ("System prompt", system.len() / 4),
+        ("Instruction files", guidance.len() / 4),
         ("Tool definitions", overhead("", &specs)),
         ("Summary of earlier turns", digest),
         ("Your messages", yours / 4),
@@ -819,6 +846,12 @@ pub fn report(
             total * 100 / budget.window,
             budget.ceiling()
         ));
+    }
+    if !files.is_empty() {
+        out.push_str("\nInstruction files in force:");
+        for file in &files {
+            out.push_str(&format!("\n  {}  ({} characters)", file.name, file.chars()));
+        }
     }
     Ok(out)
 }

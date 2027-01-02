@@ -3,6 +3,7 @@
 mod app;
 mod commands;
 mod repo;
+mod tasks;
 mod text;
 mod undo;
 mod view;

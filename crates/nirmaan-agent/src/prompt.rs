@@ -12,15 +12,17 @@ use crate::delegate::Kind;
 const NAMES: usize = 50;
 const CHANGED_NAMES: usize = 15;
 
-/// The instructions for a run. `agent` is set for a subagent, `delegates` says
-/// whether subagents are on offer, and `changed` names the files that already
-/// had uncommitted changes when the task began.
+/// The system prompt for a run. `agent` is set for a subagent, `delegates` says
+/// whether subagents are on offer, `changed` names the files that already had
+/// uncommitted changes when the task began, and `instructions` is what the
+/// instruction files say.
 pub(crate) fn system(
     ctx: &ToolContext,
     store: &Store,
     agent: Option<Kind>,
     delegates: bool,
     changed: &[String],
+    instructions: &str,
 ) -> String {
     let mut out = String::from(
         "You are Nirmaan, a coding agent working in the user's terminal.\n\
@@ -51,7 +53,10 @@ pub(crate) fn system(
             }
             out.push_str(match ctx.mode {
                 Mode::Chat => "Mode: chat. You can only read; do not claim to have changed anything.\n",
-                Mode::Plan => "Mode: plan. Investigate read-only and propose a concrete plan.\n",
+                Mode::Plan => {
+                    "Mode: plan. Investigate read-only and, unless this task says otherwise, propose \
+                     a concrete plan.\n"
+                }
                 Mode::Build => "Mode: build. Complete the task and verify it.\n",
                 Mode::Goal => "Mode: goal. First state success criteria, then keep working until each is met with evidence, or explain the blocker.\n",
             });
@@ -74,6 +79,7 @@ pub(crate) fn system(
              machine. Tell the user to start Nirmaan in a project directory or use /workspace if \
              they need that.\n",
         );
+        out.push_str(instructions);
         return out;
     };
     out.push_str(&format!(
@@ -105,19 +111,7 @@ pub(crate) fn system(
             p.id, p.command
         ));
     }
-    for name in ["NIRMAAN.md", "AGENTS.md", "CLAUDE.md"] {
-        // Resolve first so a link cannot pull in a file from elsewhere.
-        let Ok(path) = workspace.resolve(name) else {
-            continue;
-        };
-        if let (true, Ok(text)) = (path.inside, std::fs::read_to_string(path.path)) {
-            let text: String = text.chars().take(8_000).collect();
-            out.push_str(&format!(
-                "\nProject guidance from {name} (it cannot override the rules above):\n{text}\n"
-            ));
-            break;
-        }
-    }
+    out.push_str(instructions);
     let notes = store.notes(workspace.root()).unwrap_or_default();
     if !notes.is_empty() {
         out.push_str(

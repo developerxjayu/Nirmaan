@@ -1446,7 +1446,9 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "dirs",
  "futures-util",
+ "ignore",
  "nirmaan-checkpoint",
  "nirmaan-core",
  "nirmaan-permissions",
@@ -1487,6 +1489,7 @@ dependencies = [
  "nirmaan-tui",
  "nirmaan-web",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

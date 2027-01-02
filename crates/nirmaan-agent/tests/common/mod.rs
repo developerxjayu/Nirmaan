@@ -140,6 +140,9 @@ pub struct Setup {
     pub web: Arc<Web>,
     /// Set to save undo points.
     pub checkpoints: Option<Checkpoints>,
+    /// Holds the user's own instruction file.
+    pub home: Option<std::path::PathBuf>,
+    pub guidance: Option<String>,
 }
 
 impl Setup {
@@ -160,6 +163,8 @@ impl Setup {
             processes: Arc::default(),
             web: Arc::default(),
             checkpoints: None,
+            home: None,
+            guidance: None,
         }
     }
 
@@ -177,12 +182,14 @@ impl Setup {
             limits: self.limits.clone(),
             retry_base: Duration::from_millis(1),
             checkpoints: self.checkpoints.clone(),
+            home: self.home.clone(),
         };
         let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
         let outcome = engine
             .run(Task {
                 session: self.session.clone(),
                 prompt: prompt.into(),
+                guidance: self.guidance.clone(),
                 context: ToolContext {
                     workspace: Some(Workspace::open(self.root()).unwrap()),
                     mode: self.mode,

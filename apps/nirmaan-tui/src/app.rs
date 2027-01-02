@@ -9,9 +9,9 @@ use nirmaan_agent::{
     context_report, role_models, tools, Checkpoint, Checkpoints, Direction, Engine, FollowUps,
     Report, Task,
 };
-use nirmaan_core::config::Config;
+use nirmaan_core::config::{config_dir, Config};
 use nirmaan_core::secrets::Secrets;
-use nirmaan_core::{Approval, Event, Interactor, Outcome, Question, StepStatus};
+use nirmaan_core::{Approval, Event, Interactor, Mode, Outcome, Question, StepStatus};
 use nirmaan_permissions::Workspace;
 use nirmaan_providers::{connect, ModelInfo};
 use nirmaan_store::{SessionInfo, Store};
@@ -136,6 +136,9 @@ pub type Target = (usize, Option<usize>);
 pub struct Running {
     cancel: CancellationToken,
     handle: JoinHandle<Outcome>,
+    /// A command such as `/review` is running, which changes nothing even if
+    /// the chosen mode would.
+    pub(crate) read_only: bool,
 }
 
 #[derive(Default)]
@@ -330,11 +333,21 @@ impl App {
             self.notice("Wait a moment: files are being restored.");
             return self.set_input(&prompt);
         }
-        if self.running.is_some() {
+        if let Some(running) = &self.running {
+            if running.read_only {
+                // It would be answered in the command's read-only mode.
+                self.notice("This command only reads. Send your message when it is done.");
+                return self.set_input(&prompt);
+            }
             self.follow_ups.lock().expect("queue").push_back(prompt);
             return;
         }
-        self.launch(prompt, false);
+        self.launch(prompt, false, None);
+    }
+
+    /// Start a task that a command describes, in the mode it needs.
+    pub(crate) fn start_command(&mut self, typed: String, mode: Mode, guidance: String) {
+        self.launch(typed, false, Some((mode, guidance)));
     }
 
     /// Compact the open session, keeping what `focus` describes.
@@ -342,11 +355,11 @@ impl App {
         if self.session.is_none() {
             return self.notice("Nothing to compact yet.");
         }
-        self.launch(focus, true);
+        self.launch(focus, true, None);
     }
 
     /// Start the engine on a task, or on compacting the session.
-    fn launch(&mut self, prompt: String, compact: bool) {
+    fn launch(&mut self, prompt: String, compact: bool, command: Option<(Mode, String)>) {
         let provider = self.config.active().and_then(|(provider, model)| {
             connect(provider, model, &self.secrets).map_err(anyhow::Error::from)
         });
@@ -376,11 +389,20 @@ impl App {
             retry_base: Duration::from_secs(1),
             roles,
             checkpoints: self.checkpoints(),
+            home: Some(config_dir()),
         };
+        let mut context = self.tool_context(cancel.clone());
+        let chosen = context.mode;
+        let guidance = command.map(|(mode, guidance)| {
+            context.mode = mode;
+            guidance
+        });
+        let read_only = context.mode != chosen;
         let task = Task {
             session,
             prompt,
-            context: self.tool_context(cancel.clone()),
+            guidance,
+            context,
             follow_ups: self.follow_ups.clone(),
             events: self.events.clone(),
         };
@@ -390,6 +412,7 @@ impl App {
         }
         self.running = Some(Running {
             cancel,
+            read_only,
             handle: tokio::spawn(async move {
                 if compact {
                     engine.compact_session(task).await
@@ -486,6 +509,7 @@ impl App {
             &ctx,
             &self.config.active_limits(),
             self.session.as_deref(),
+            Some(&config_dir()),
         );
         if let Some(report) = self.report(report) {
             self.notice(report);
@@ -893,7 +917,7 @@ impl App {
         matches
     }
 
-    fn set_input(&mut self, text: &str) {
+    pub(crate) fn set_input(&mut self, text: &str) {
         self.input = text.chars().collect();
         self.cursor = self.input.len();
     }

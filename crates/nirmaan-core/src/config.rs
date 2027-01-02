@@ -531,6 +531,11 @@ pub fn config_path() -> PathBuf {
     state_dir(dirs::config_dir()).join("config.toml")
 }
 
+/// The folder for the user's own files, such as an `AGENTS.md` for every project.
+pub fn config_dir() -> PathBuf {
+    state_dir(dirs::config_dir())
+}
+
 /// Where keys go when there is no system credential store.
 pub fn secrets_path() -> PathBuf {
     state_dir(dirs::config_dir()).join("secrets.toml")

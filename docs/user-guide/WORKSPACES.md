@@ -13,4 +13,27 @@ leave the workspace without the permission check seeing it. `unrestricted` allow
 leaving. Commands are not confined this way; see
 [SECURITY](../architecture/SECURITY.md).
 
-Put instructions for the agent in `NIRMAAN.md` or `AGENTS.md` at the root.
+## Instruction files
+
+Tell the agent about a project once, in a file, instead of in every message.
+
+| Where | Applies to |
+|---|---|
+| `AGENTS.md` in Nirmaan's settings folder (beside `config.toml`) | every project of yours |
+| `AGENTS.md` at the project root | the project |
+| `AGENTS.md` in a folder below | work in that folder |
+
+In each folder the first of `AGENTS.override.md`, `NIRMAAN.md`, `AGENTS.md` and
+`CLAUDE.md` is used. In a git repository, files between the repository's top and
+your workspace apply too. A folder's file is loaded when the agent first works
+there, and a change there waits until the model has read it. Files in
+dependencies, git-ignored folders and repositories nested inside yours are left
+alone.
+
+- `nirmaan init` writes a starter `AGENTS.md` from your manifests, without a
+  model. It never replaces a file.
+- `/init` in Nirmaan has the agent write it, or improve the one you have.
+- `/context` lists the files in force and what they cost.
+
+They guide the model. They cannot grant a permission: approvals are asked for
+whatever a file says.

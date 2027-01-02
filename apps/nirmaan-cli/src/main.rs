@@ -1,3 +1,5 @@
+mod init;
+
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,7 +13,7 @@ use nirmaan_agent::{
     Shadow, Task,
 };
 use nirmaan_core::config::{
-    config_path, database_path, Config, ProviderConfig, ProviderKind, Service,
+    config_dir, config_path, database_path, Config, ProviderConfig, ProviderKind, Service,
 };
 use nirmaan_core::secrets::{Secrets, Source};
 use nirmaan_core::{Approval, Event, Interactor, Mode, Outcome, Profile, Question};
@@ -53,6 +55,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Write a starter AGENTS.md for this project, without a model
+    Init,
     /// List saved sessions
     Sessions,
     /// Take back what the last task changed in this project
@@ -253,6 +257,15 @@ fn workspace(explicit: Option<PathBuf>) -> Result<Option<Workspace>> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if matches!(cli.command, Some(Command::Init)) {
+        let Some(workspace) = workspace(cli.workspace)? else {
+            anyhow::bail!(
+                "this folder is not used as a project (it is your home or a system folder). \
+                 Go into a project folder, or pass --workspace <folder>."
+            );
+        };
+        return init::init(workspace.root());
+    }
     // Works even when the configuration does not load: a newer version may be the fix.
     if matches!(cli.command, Some(Command::Update)) {
         println!(
@@ -277,7 +290,7 @@ async fn main() -> Result<()> {
     let workspace = workspace(cli.workspace)?;
 
     match command {
-        Some(Command::Keys { .. } | Command::Update) => {}
+        Some(Command::Keys { .. } | Command::Update | Command::Init) => {}
         Some(Command::Undo { yes }) => {
             restore(&config, &store, workspace, Direction::Undo, yes).await?
         }
@@ -458,11 +471,13 @@ async fn headless(
         retry_base: Duration::from_secs(1),
         roles,
         checkpoints: nirmaan_agent::checkpoints(&config),
+        home: Some(config_dir()),
     };
     let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
     let task = Task {
         session,
         prompt,
+        guidance: None,
         context: ToolContext {
             workspace,
             mode: mode.unwrap_or(config.mode),

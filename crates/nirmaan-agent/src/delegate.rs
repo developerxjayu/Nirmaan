@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use nirmaan_core::config::Config;
@@ -310,6 +310,7 @@ impl Engine {
                 roles: Default::default(),
                 // The parent's recorder, shared through the context, covers it.
                 checkpoints: None,
+                home: self.home.clone(),
             };
             let run = Run {
                 session: None,
@@ -319,6 +320,10 @@ impl Engine {
                     kind,
                 }),
                 changed_before: Vec::new(),
+                // It follows the same instructions as its parent.
+                folders: Mutex::new(parent.folders.lock().expect("folders").clone()),
+                // The parent's brief says what the subagent is for.
+                guidance: None,
                 ctx: ToolContext {
                     mode: if kind.read_only() {
                         Mode::Plan

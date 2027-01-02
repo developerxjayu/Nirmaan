@@ -3,17 +3,20 @@
 
 mod context;
 mod delegate;
+mod instructions;
 mod memory;
 mod prompt;
 mod undo;
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use context::{Budget, Context, Trigger, HARNESS};
 use delegate::Agent;
 use futures_util::future::join_all;
+use instructions::Folders;
 use nirmaan_core::config::Limits;
 use nirmaan_core::{Block, Event, Message, Mode, Outcome, PlanStep, Role, StepStatus, ToolSpec};
 use nirmaan_providers::{OnText, Provider, ProviderError, Request, Response, StopReason};
@@ -25,6 +28,7 @@ use tokio::sync::Semaphore;
 
 pub use context::report as context_report;
 pub use delegate::{role_models, RoleModel, ROLES};
+pub use instructions::NAMES as INSTRUCTION_FILES;
 pub use memory::Remember;
 pub use nirmaan_checkpoint::{
     Checkpoint, Checkpoints, Direction, FileChange, Kind, Plan, Report, Shadow,
@@ -52,6 +56,8 @@ pub struct Engine {
     pub roles: HashMap<String, RoleModel>,
     /// Where each task's changes are saved for undo. `None` turns that off.
     pub checkpoints: Option<Checkpoints>,
+    /// The folder holding the user's own instruction file, if there is one.
+    pub home: Option<PathBuf>,
 }
 
 /// The built-in tools plus project memory.
@@ -64,6 +70,9 @@ pub fn tools(store: Arc<Store>) -> Registry {
 pub struct Task {
     pub session: String,
     pub prompt: String,
+    /// How to go about this one task, such as what a command asks for. It is
+    /// part of the system prompt, so it lasts through compaction.
+    pub guidance: Option<String>,
     pub context: ToolContext,
     pub follow_ups: FollowUps,
     pub events: UnboundedSender<Event>,
@@ -79,6 +88,9 @@ pub(crate) struct Run {
     agent: Option<Agent>,
     /// Files with uncommitted changes when the task began.
     changed_before: Vec<String>,
+    /// Folders whose instruction files are in force.
+    folders: Mutex<Folders>,
+    guidance: Option<String>,
     ctx: ToolContext,
     follow_ups: FollowUps,
     events: UnboundedSender<Event>,
@@ -279,6 +291,8 @@ impl Engine {
             log: Some(task.session),
             agent: None,
             changed_before: Vec::new(),
+            folders: Mutex::default(),
+            guidance: task.guidance,
             ctx,
             follow_ups: task.follow_ups,
             events: task.events,
@@ -379,11 +393,16 @@ impl Engine {
     }
 
     fn load(&self, run: &Run) -> Result<Context, Stop> {
-        match &run.session {
+        let context = match &run.session {
             Some(session) => Context::load(&self.store, session)
-                .map_err(|e| Stop::Failed(format!("could not load the session: {e}"))),
-            None => Ok(Context::default()),
+                .map_err(|e| Stop::Failed(format!("could not load the session: {e}")))?,
+            None => Context::default(),
+        };
+        // A resumed session keeps the instructions of the folders it worked in.
+        if let Some(workspace) = &run.ctx.workspace {
+            context.recall(workspace, &mut run.folders.lock().expect("folders"));
         }
+        Ok(context)
     }
 
     /// Whether the main agent may use subagents here.
@@ -406,7 +425,43 @@ impl Engine {
     fn system(&self, run: &Run) -> String {
         let kind = run.agent.as_ref().map(|a| a.kind);
         let delegates = self.delegates(&run.ctx);
-        prompt::system(&run.ctx, &self.store, kind, delegates, &run.changed_before)
+        let instructions = {
+            let mut folders = run.folders.lock().expect("folders");
+            let workspace = run.ctx.workspace.as_ref();
+            let files = instructions::gather(self.home.as_deref(), workspace, &folders);
+            let text = instructions::render(&files, &folders, self.limits.context_tokens);
+            folders.mark_shown();
+            text
+        };
+        let mut system = prompt::system(
+            &run.ctx,
+            &self.store,
+            kind,
+            delegates,
+            &run.changed_before,
+            &instructions,
+        );
+        if let Some(guidance) = &run.guidance {
+            system.push_str(&format!("\nThis task:\n{guidance}\n"));
+        }
+        system
+    }
+
+    /// Note the folders a call works in. Returns those with instructions the
+    /// model has not been given.
+    fn work_in(&self, run: &Run, name: &str, input: &Value) -> Vec<String> {
+        let Some(workspace) = &run.ctx.workspace else {
+            return Vec::new();
+        };
+        let mut found: Vec<String> = instructions::paths_in(name, input)
+            .iter()
+            .flat_map(|path| instructions::covering(workspace, path))
+            .collect();
+        found.sort();
+        found.dedup();
+        let mut folders = run.folders.lock().expect("folders");
+        folders.touch(&found);
+        folders.unseen(&found).cloned().collect()
     }
 
     fn emit(&self, run: &Run, event: Event) {
@@ -494,9 +549,9 @@ impl Engine {
         opening.blocks.extend(self.process_news(run));
         self.record(run, &mut context, opening)?;
 
-        let system = self.system(run);
+        let mut system = self.system(run);
         let tools = self.specs(run);
-        let overhead = context::overhead(&system, &tools);
+        let mut overhead = context::overhead(&system, &tools);
         let max_steps = if goal {
             self.limits.goal_max_steps
         } else {
@@ -637,6 +692,20 @@ impl Engine {
 
             continuations = 0;
             let (mut results, stalled) = self.run_calls(run, calls, progress).await;
+            // Working in a new folder can bring its instructions into force.
+            let fresh = run.folders.lock().expect("folders").fresh();
+            if !fresh.is_empty() {
+                system = self.system(run);
+                overhead = context::overhead(&system, &tools);
+                let places = format!("{}/", fresh.join("/, "));
+                self.status(run, &format!("Loaded the instructions for {places}"));
+                results.push(Block::Text {
+                    text: format!(
+                        "{HARNESS} The instruction files covering {places} are now part of your \
+                         instructions. Check that your work there follows them."
+                    ),
+                });
+            }
             // After an interrupt they stay queued for the user to decide.
             if !ctx.cancel.is_cancelled() {
                 results.extend(self.process_news(run));
@@ -743,15 +812,30 @@ impl Engine {
             .agent
             .as_ref()
             .and_then(|agent| agent.refusal(name, self.tools.mutates(name)));
+        // Nothing is changed in a folder before the model has its instructions.
+        let may_change = matches!(run.ctx.mode, Mode::Build | Mode::Goal);
+        let unread = match may_change && self.tools.mutates(name) {
+            true => self.work_in(run, name, input),
+            false => Vec::new(),
+        };
         let outcome = if let Some(why) = refusal {
             Err(ToolError::Denied(why))
+        } else if !unread.is_empty() {
+            Err(ToolError::Failed(format!(
+                "nothing was changed yet: {}/ has instructions you had not been given. They are \
+                 now part of your instructions; make the change again, following them.",
+                unread.join("/, ")
+            )))
         } else if name == delegate::NAME {
             Ok(Err(self.delegate(run, id, input).await))
         } else {
-            self.tools
+            let done = self
+                .tools
                 .execute(name, input.clone(), &run.ctx)
                 .await
-                .map(Ok)
+                .map(Ok);
+            self.work_in(run, name, input);
+            done
         };
         self.undo_notice(run).await;
         let finished = match outcome {

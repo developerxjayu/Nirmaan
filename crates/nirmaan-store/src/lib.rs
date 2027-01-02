@@ -302,10 +302,11 @@ impl Store {
             for block in &message.blocks {
                 match block {
                     Block::Text { text } => {
-                        let who = if message.role == Role::User {
-                            "User"
-                        } else {
-                            "Nirmaan"
+                        // Notes the harness added are not the user's words.
+                        let who = match message.role {
+                            Role::User if text.starts_with("[Nirmaan]") => "Nirmaan (note)",
+                            Role::User => "User",
+                            _ => "Nirmaan",
                         };
                         out.push_str(&format!("\n## {who}\n\n{text}\n"));
                     }

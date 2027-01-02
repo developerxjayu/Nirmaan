@@ -24,6 +24,9 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/session", "New, rename, delete, clear or export"),
     ("/new", "Start a new session"),
     ("/workspace", "Select the project directory"),
+    ("/init", "Write or improve AGENTS.md for this project"),
+    ("/plan", "Plan a task without changing anything"),
+    ("/review", "Review uncommitted changes, a branch or a PR"),
     ("/undo", "Take back what the last task changed"),
     ("/redo", "Put undone changes back"),
     ("/diff", "Show what the last task changed"),
@@ -463,6 +466,7 @@ pub fn run(app: &mut App, line: &str) {
                     .collect(),
             )
         }
+        "/init" | "/review" | "/plan" => return app.command_task(line),
         "/compact" => {
             let focus = line[name.len()..].trim().to_string();
             return app.compact(focus);

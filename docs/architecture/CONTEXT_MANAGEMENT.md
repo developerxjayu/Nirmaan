@@ -37,6 +37,29 @@ gets smaller.
    repeats with smaller targets. If summarising itself fails, a digest is built
    from the records alone.
 
+## Instruction files
+
+Part of the system prompt, so compaction never drops them
+(`crates/nirmaan-agent/src/instructions.rs`).
+
+- Order, general to specific: your own, the project from its repository top down
+  to the workspace, then folders below the workspace.
+- A folder's file loads when a file tool first works in that folder. The system
+  prompt is rebuilt for the next request, and the model is told.
+- A change in a folder whose file the model has not seen is not made: the file
+  loads and the model makes the change again.
+- A resumed session, and a subagent, start with the folders already worked in.
+  They are worked out from the conversation and the summary's file lists.
+- Budget: 32 characters per 100 tokens of window (about 8%), between 3,000 and
+  32,000. Short files stay whole; long ones share the rest and keep their start
+  and end. Past eight folders, the least recently used are only named.
+
+## Task guidance
+
+`/init`, `/review` and `/plan` add their instructions to the system prompt for
+that one task. They survive compaction and are not carried into the next task or
+the transcript.
+
 ## Guarantees
 
 - A tool call is never separated from its result.

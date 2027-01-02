@@ -58,6 +58,23 @@ Sources: `codex-rs/core/src/compact.rs`, `codex-rs/protocol/src/openai_models.rs
   needing approval is denied.
 - Goose, OpenCode and Hermes keep sessions in SQLite.
 
+## Project instructions and review (read for 0.3)
+
+- Codex reads `AGENTS.md` from the project root down to the working directory,
+  up to 32 KiB, and has `/init` and a review rubric that ranks findings P0 to P3
+  and reports only what the change introduced.
+- OpenCode's init prompt asks for a short file of facts an agent would miss,
+  checked against manifests and CI; its review defaults to uncommitted changes
+  and reads the whole of each changed file.
+- Goose loads a folder's hint file when a file there is touched.
+- Hermes caps context files at a share of the window, keeping head and tail, and
+  scans them for injected instructions.
+
+Nirmaan takes the window-sized budget, loading folders as they are worked in,
+and read-only review with ranked findings. It adds holding a change until the
+folder's file has been read. It does not scan wording for injection, which is
+easy to evade; permissions do not depend on the prompt.
+
 ## What Nirmaan takes from this
 
 The design that follows from these notes is in

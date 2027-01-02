@@ -12,5 +12,5 @@ Next, in order:
 2. **Git and GitHub tools:** status, diff, history, staging, commits, branches;
    pull requests and issues through `gh`. Never discards your changes.
 3. **Safety:** command sandbox, allow and deny rules.
-4. **Extensibility:** MCP, `nirmaan init` and project instructions, skills.
+4. **Extensibility:** MCP, skills.
 5. **Polish:** markdown rendering, themes, provider editing, media attachments.

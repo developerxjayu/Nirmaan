@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use nirmaan_core::config::Config;
-use nirmaan_core::{Event, Outcome};
+use nirmaan_core::config::{Config, ModelConfig, ProviderConfig, ProviderKind};
+use nirmaan_core::{Event, Mode, Outcome};
 use nirmaan_permissions::Workspace;
 use nirmaan_store::Store;
 use ratatui::backend::TestBackend;
@@ -523,4 +523,45 @@ fn keys_are_added_from_the_menus_without_ever_showing() {
         find(&lines, "anthropic").contains("no API key"),
         "{lines:?}"
     );
+}
+
+/// A model that is set up and never answers.
+fn with_model(app: &mut App) {
+    let mut provider = ProviderConfig::preset(ProviderKind::Ollama);
+    provider.name = "local".into();
+    provider.base_url = Some("http://127.0.0.1:9/v1".into());
+    app.config.providers = vec![provider];
+    app.config.models = vec![ModelConfig {
+        provider: "local".into(),
+        id: "m".into(),
+        thinking: Default::default(),
+        level: None,
+        context_window: None,
+    }];
+    app.config.model = "local/m".into();
+}
+
+#[tokio::test]
+async fn review_only_reads_and_leaves_the_chosen_mode_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    with_model(&mut app);
+    command(&mut app, "/review main");
+    assert!(app.running.as_ref().expect("started").read_only);
+    assert_eq!(app.config.mode, Mode::Build);
+    // A message sent now is not swallowed by the read-only task.
+    command(&mut app, "fix it");
+    assert_eq!(app.input.iter().collect::<String>(), "fix it");
+    assert!(app.follow_ups.lock().unwrap().is_empty());
+}
+
+#[test]
+fn plan_alone_changes_the_mode_and_init_needs_to_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    command(&mut app, "/plan");
+    assert_eq!(app.config.mode, Mode::Plan);
+    command(&mut app, "/init");
+    find(&screen(&mut app, 100, 30), "switch to build mode");
+    assert!(app.running.is_none());
 }

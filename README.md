@@ -30,6 +30,7 @@ Then:
 ```sh
 nirmaan keys set anthropic        # or openrouter, openai, gemini
 cd ~/code/my-project
+nirmaan init                      # optional: a starter AGENTS.md
 nirmaan
 ```
 
@@ -43,6 +44,7 @@ nirmaan run "explain what this project does" --mode chat
 
 - Agent loop with tool use, retries, interruption, stall detection and layered context compaction
 - Modes `chat`, `plan`, `build`, `goal`; permission profiles `ask`, `balanced`, `unrestricted`
+- `AGENTS.md` instructions, yours, the project's and each folder's, sized to the model; `/init`, `/review`, `/plan`
 - Tools: read, list, search, write, edit and delete files; run commands, also in the background; ask you; plan; remember
 - Undo, redo and diff of what each task changed, without touching your git history
 - Git: status, diff, history, commit, branch and push; GitHub pull requests, issues and Actions through `gh`, asking before anything is pushed or posted

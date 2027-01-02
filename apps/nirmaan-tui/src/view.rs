@@ -454,8 +454,13 @@ fn status(app: &App, total: usize) -> Vec<Line<'static>> {
     let mode = app.config.mode.label();
     let profile = app.config.permissions.label();
     let name = model.map_or(app.config.model.clone(), |m| m.id);
+    // A command such as /review only reads, whatever mode is chosen.
+    let mode = match &app.running {
+        Some(running) if running.read_only => "Mode: plan, for this command".into(),
+        _ => format!("Mode: {mode} ({profile})"),
+    };
     let mut parts = vec![
-        format!("Mode: {mode} ({profile})"),
+        mode,
         format!("Model: {name}"),
         format!("Thinking: {thinking}"),
         format!("Directory: {directory}"),
